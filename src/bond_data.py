@@ -19,12 +19,36 @@ import pandas as pd
 import requests
 
 from .config import (
+    AKSHARE_CALL_TIMEOUT_SECONDS,
     DATA_CACHE_TTL_HOURS,
     FETCH_RETRY_ATTEMPTS,
     FETCH_RETRY_DELAY_SECONDS,
     MACRO_BACKFILL_YEARS,
 )
-from .database import get_fetch_meta, init_schema, set_fetch_meta
+from .database import db_lock, db_transaction, get_fetch_meta, init_schema, set_fetch_meta
+
+_ORIG_SESSION_REQUEST = requests.Session.request
+_TIMEOUT_PATCHED = False
+
+
+def install_default_requests_timeout(timeout_seconds: float = AKSHARE_CALL_TIMEOUT_SECONDS) -> None:
+    """Ensure all requests.Session calls (including AKShare) carry an explicit timeout."""
+    global _TIMEOUT_PATCHED
+    if _TIMEOUT_PATCHED:
+        return
+
+    default_tuple = (min(10.0, float(timeout_seconds)), float(timeout_seconds))
+
+    def _wrapped_request(self, method, url, *args, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = default_tuple
+        return _ORIG_SESSION_REQUEST(self, method, url, *args, **kwargs)
+
+    requests.Session.request = _wrapped_request  # type: ignore[method-assign]
+    _TIMEOUT_PATCHED = True
+
+
+install_default_requests_timeout()
 
 logger = logging.getLogger(__name__)
 
@@ -149,17 +173,17 @@ def _upsert_bond_yield_df(conn: sqlite3.Connection, df: pd.DataFrame) -> int:
         )
     if not records:
         return 0
-    conn.executemany(
-        """
-        INSERT INTO bond_yields (curve_name, date, m3, m6, y1, y3, y5, y7, y10, y30)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(curve_name, date) DO UPDATE SET
-            m3=excluded.m3, m6=excluded.m6, y1=excluded.y1, y3=excluded.y3,
-            y5=excluded.y5, y7=excluded.y7, y10=excluded.y10, y30=excluded.y30
-        """,
-        records,
-    )
-    conn.commit()
+    with db_transaction(conn):
+        conn.executemany(
+            """
+            INSERT INTO bond_yields (curve_name, date, m3, m6, y1, y3, y5, y7, y10, y30)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(curve_name, date) DO UPDATE SET
+                m3=excluded.m3, m6=excluded.m6, y1=excluded.y1, y3=excluded.y3,
+                y5=excluded.y5, y7=excluded.y7, y10=excluded.y10, y30=excluded.y30
+            """,
+            records,
+        )
     return len(records)
 
 
@@ -185,17 +209,17 @@ def _upsert_repo_df(conn: sqlite3.Connection, df: pd.DataFrame) -> int:
         )
     if not records:
         return 0
-    conn.executemany(
-        """
-        INSERT INTO repo_rates (date, fr001, fr007, fr014, fdr001, fdr007, fdr014)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(date) DO UPDATE SET
-            fr001=excluded.fr001, fr007=excluded.fr007, fr014=excluded.fr014,
-            fdr001=excluded.fdr001, fdr007=excluded.fdr007, fdr014=excluded.fdr014
-        """,
-        records,
-    )
-    conn.commit()
+    with db_transaction(conn):
+        conn.executemany(
+            """
+            INSERT INTO repo_rates (date, fr001, fr007, fr014, fdr001, fdr007, fdr014)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(date) DO UPDATE SET
+                fr001=excluded.fr001, fr007=excluded.fr007, fr014=excluded.fr014,
+                fdr001=excluded.fdr001, fdr007=excluded.fdr007, fdr014=excluded.fdr014
+            """,
+            records,
+        )
     return len(records)
 
 
@@ -216,14 +240,15 @@ def fetch_and_cache_bond_yields(
     for idx, (c_start, c_end) in enumerate(chunks):
         s_iso, e_iso = c_start.isoformat(), c_end.isoformat()
         if not refresh:
-            row = conn.execute(
-                """
-                SELECT COUNT(DISTINCT date) AS n_days, MAX(date) AS max_dt
-                FROM bond_yields
-                WHERE curve_name = '中债国债收益率曲线' AND date >= ? AND date <= ?
-                """,
-                (s_iso, e_iso),
-            ).fetchone()
+            with db_lock():
+                row = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT date) AS n_days, MAX(date) AS max_dt
+                    FROM bond_yields
+                    WHERE curve_name = '中债国债收益率曲线' AND date >= ? AND date <= ?
+                    """,
+                    (s_iso, e_iso),
+                ).fetchone()
             n_days = int(row["n_days"] or 0)
             max_dt = row["max_dt"]
             is_recent = c_end >= (today - timedelta(days=14))
@@ -269,10 +294,11 @@ def fetch_and_cache_repo_rates(
         s_iso, e_iso = c_start.isoformat(), c_end.isoformat()
 
         if not refresh:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n_days, MAX(date) AS max_dt FROM repo_rates WHERE date >= ? AND date <= ?",
-                (s_iso, e_iso),
-            ).fetchone()
+            with db_lock():
+                row = conn.execute(
+                    "SELECT COUNT(*) AS n_days, MAX(date) AS max_dt FROM repo_rates WHERE date >= ? AND date <= ?",
+                    (s_iso, e_iso),
+                ).fetchone()
             n_days = int(row["n_days"] or 0)
             max_dt = row["max_dt"]
             is_recent = yr == today.year
@@ -315,17 +341,20 @@ def ensure_macro_fresh(
     ttl_hours: float = DATA_CACHE_TTL_HOURS,
     backfill_years: int = MACRO_BACKFILL_YEARS,
     force: bool = False,
+    required_date: Optional[str] = None,
 ) -> dict[str, Any]:
     """Ensure ChinaBond yields & repo rates cover multi-year history and stay fresh."""
     last_refresh = get_fetch_meta("macro_refreshed_at", conn=conn)
-    row = conn.execute(
-        "SELECT COUNT(DISTINCT date) AS n_days, MAX(date) AS max_dt "
-        "FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
-    ).fetchone()
+    with db_lock():
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT date) AS n_days, MAX(date) AS max_dt "
+            "FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
+        ).fetchone()
     n_days = int(row["n_days"] or 0) if row else 0
     max_dt = row["max_dt"] if row else None
 
-    if not force and n_days >= 750 and _is_fresh_timestamp(last_refresh, ttl_hours):
+    needs_date_catchup = bool(required_date and (not max_dt or max_dt < required_date))
+    if not force and not needs_date_catchup and n_days >= 750 and _is_fresh_timestamp(last_refresh, ttl_hours):
         return {"refreshed": False, "n_days": n_days, "max_date": max_dt}
 
     today = datetime.now(SHANGHAI_TZ).date()
@@ -348,10 +377,11 @@ def ensure_macro_fresh(
         _upsert_repo_df(conn, df_r)
 
     set_fetch_meta("macro_refreshed_at", datetime.now(SHANGHAI_TZ).isoformat(), conn=conn)
-    row2 = conn.execute(
-        "SELECT COUNT(DISTINCT date) AS n_days, MAX(date) AS max_dt "
-        "FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
-    ).fetchone()
+    with db_lock():
+        row2 = conn.execute(
+            "SELECT COUNT(DISTINCT date) AS n_days, MAX(date) AS max_dt "
+            "FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
+        ).fetchone()
     return {
         "refreshed": True,
         "n_days": int(row2["n_days"] or 0),
@@ -550,43 +580,49 @@ def fetch_and_cache_fund(
     session: Optional[requests.Session] = None,
     refresh: bool = False,
     ttl_hours: Optional[float] = None,
+    required_date: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Fetch fund metadata and full NAV history, reconstruct total return, and persist."""
+    """Fetch fund metadata and full NAV history, reconstruct total return, and persist atomically."""
     code = str(code).strip()
     if not refresh:
-        meta_row = conn.execute("SELECT * FROM fund_meta WHERE code = ?", (code,)).fetchone()
-        nav_row = conn.execute(
-            "SELECT COUNT(*) AS n, MAX(date) AS max_dt, MIN(date) AS min_dt FROM fund_nav WHERE code = ?",
-            (code,),
-        ).fetchone()
+        with db_lock():
+            meta_row = conn.execute("SELECT * FROM fund_meta WHERE code = ?", (code,)).fetchone()
+            nav_row = conn.execute(
+                "SELECT COUNT(*) AS n, MAX(date) AS max_dt, MIN(date) AS min_dt FROM fund_nav WHERE code = ?",
+                (code,),
+            ).fetchone()
         if meta_row is not None and nav_row is not None and int(nav_row["n"] or 0) > 10:
-            if ttl_hours is not None:
-                if _is_fresh_timestamp(meta_row["updated_at"], ttl_hours):
-                    return {
-                        "code": code,
-                        "name": meta_row["name"],
-                        "cached": True,
-                        "rows": int(nav_row["n"]),
-                        "first_date": nav_row["min_dt"],
-                        "last_date": nav_row["max_dt"],
-                    }
-            else:
-                today = datetime.now(SHANGHAI_TZ).date()
-                if nav_row["max_dt"] and nav_row["max_dt"] >= (today - timedelta(days=2)).isoformat():
-                    return {
-                        "code": code,
-                        "name": meta_row["name"],
-                        "cached": True,
-                        "rows": int(nav_row["n"]),
-                        "first_date": nav_row["min_dt"],
-                        "last_date": nav_row["max_dt"],
-                    }
+            needs_date_catchup = bool(required_date and (not nav_row["max_dt"] or nav_row["max_dt"] < required_date))
+            if not needs_date_catchup:
+                if ttl_hours is not None:
+                    if _is_fresh_timestamp(meta_row["updated_at"], ttl_hours):
+                        return {
+                            "code": code,
+                            "name": meta_row["name"],
+                            "cached": True,
+                            "rows": int(nav_row["n"]),
+                            "first_date": nav_row["min_dt"],
+                            "last_date": nav_row["max_dt"],
+                        }
+                else:
+                    today = datetime.now(SHANGHAI_TZ).date()
+                    if nav_row["max_dt"] and nav_row["max_dt"] >= (today - timedelta(days=2)).isoformat():
+                        return {
+                            "code": code,
+                            "name": meta_row["name"],
+                            "cached": True,
+                            "rows": int(nav_row["n"]),
+                            "first_date": nav_row["min_dt"],
+                            "last_date": nav_row["max_dt"],
+                        }
 
     sess = session or requests.Session()
     sess.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://fund.eastmoney.com/"})
 
+    req_timeout = min(15.0, float(AKSHARE_CALL_TIMEOUT_SECONDS))
+
     def _fetch_pz():
-        r = sess.get(f"https://fund.eastmoney.com/pingzhongdata/{code}.js", timeout=15)
+        r = sess.get(f"https://fund.eastmoney.com/pingzhongdata/{code}.js", timeout=req_timeout)
         r.raise_for_status()
         return r.text
 
@@ -595,48 +631,64 @@ def fetch_and_cache_fund(
     if not pz["dw_list"]:
         raise ValueError(f"未获取到基金 {code} 的净值历史（请确认基金代码是否正确）")
 
+    # Reconstruct completely in memory BEFORE touching SQLite so failures never leave partial rows
+    df_nav, stats = reconstruct_nav_dataframe(code, pz["dw_list"], pz["ac_list"])
+    if df_nav.empty:
+        raise ValueError(f"基金 {code} 净值重建结果为空")
+
     fund_type, benchmark_text = None, None
     try:
-        r_jbgk = sess.get(f"https://fundf10.eastmoney.com/jbgk_{code}.html", timeout=15)
+        r_jbgk = sess.get(f"https://fundf10.eastmoney.com/jbgk_{code}.html", timeout=req_timeout)
         if r_jbgk.ok:
             fund_type, benchmark_text = _parse_jbgk_meta(r_jbgk.text)
     except Exception as exc:
         logger.warning("Failed fetching jbgk for %s: %s", code, exc)
 
     now_iso = datetime.now(SHANGHAI_TZ).isoformat()
-    conn.execute(
-        """
-        INSERT INTO fund_meta (
-            code, name, fund_type, benchmark_text, alloc_date,
-            stock_pct, bond_pct, cash_pct, net_assets, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(code) DO UPDATE SET
-            name=COALESCE(excluded.name, fund_meta.name),
-            fund_type=COALESCE(excluded.fund_type, fund_meta.fund_type),
-            benchmark_text=COALESCE(excluded.benchmark_text, fund_meta.benchmark_text),
-            alloc_date=excluded.alloc_date,
-            stock_pct=excluded.stock_pct,
-            bond_pct=excluded.bond_pct,
-            cash_pct=excluded.cash_pct,
-            net_assets=excluded.net_assets,
-            updated_at=excluded.updated_at
-        """,
+    nav_records = [
         (
-            code,
-            pz["name"],
-            fund_type,
-            benchmark_text,
-            pz["alloc_date"],
-            pz["stock_pct"],
-            pz["bond_pct"],
-            pz["cash_pct"],
-            pz["net_assets"],
-            now_iso,
-        ),
-    )
+            r["code"],
+            r["date"],
+            r["unit_nav"],
+            r["acc_nav"],
+            r["equity_return_pct"],
+            r["reinvested_nav"],
+            r["unit_money"],
+        )
+        for r in df_nav.to_dict("records")
+    ]
 
-    df_nav, stats = reconstruct_nav_dataframe(code, pz["dw_list"], pz["ac_list"])
-    if not df_nav.empty:
+    with db_transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO fund_meta (
+                code, name, fund_type, benchmark_text, alloc_date,
+                stock_pct, bond_pct, cash_pct, net_assets, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(code) DO UPDATE SET
+                name=COALESCE(excluded.name, fund_meta.name),
+                fund_type=COALESCE(excluded.fund_type, fund_meta.fund_type),
+                benchmark_text=COALESCE(excluded.benchmark_text, fund_meta.benchmark_text),
+                alloc_date=excluded.alloc_date,
+                stock_pct=excluded.stock_pct,
+                bond_pct=excluded.bond_pct,
+                cash_pct=excluded.cash_pct,
+                net_assets=excluded.net_assets,
+                updated_at=excluded.updated_at
+            """,
+            (
+                code,
+                pz["name"],
+                fund_type,
+                benchmark_text,
+                pz["alloc_date"],
+                pz["stock_pct"],
+                pz["bond_pct"],
+                pz["cash_pct"],
+                pz["net_assets"],
+                now_iso,
+            ),
+        )
         conn.executemany(
             """
             INSERT INTO fund_nav (
@@ -649,20 +701,8 @@ def fetch_and_cache_fund(
                 reinvested_nav=excluded.reinvested_nav,
                 unit_money=excluded.unit_money
             """,
-            [
-                (
-                    r["code"],
-                    r["date"],
-                    r["unit_nav"],
-                    r["acc_nav"],
-                    r["equity_return_pct"],
-                    r["reinvested_nav"],
-                    r["unit_money"],
-                )
-                for r in df_nav.to_dict("records")
-            ],
+            nav_records,
         )
-    conn.commit()
     return {"code": code, "name": pz["name"], "cached": False, **stats}
 
 
@@ -671,9 +711,12 @@ def ensure_fund_fresh(
     code: str,
     ttl_hours: float = DATA_CACHE_TTL_HOURS,
     force: bool = False,
+    required_date: Optional[str] = None,
 ) -> dict[str, Any]:
     """Ensure a single fund's metadata & NAV history are cached within TTL."""
-    return fetch_and_cache_fund(conn, code=code, refresh=force, ttl_hours=ttl_hours)
+    return fetch_and_cache_fund(
+        conn, code=code, refresh=force, ttl_hours=ttl_hours, required_date=required_date
+    )
 
 
 async def async_ensure_macro_fresh(
@@ -681,12 +724,26 @@ async def async_ensure_macro_fresh(
     ttl_hours: float = DATA_CACHE_TTL_HOURS,
     backfill_years: int = MACRO_BACKFILL_YEARS,
     force: bool = False,
+    required_date: Optional[str] = None,
 ) -> dict[str, Any]:
     loop_id = id(asyncio.get_running_loop())
     lock = _MACRO_REFRESH_LOCKS.setdefault(loop_id, asyncio.Lock())
     async with lock:
-        return await asyncio.to_thread(
-            ensure_macro_fresh, conn, ttl_hours, backfill_years, force
+        with db_lock():
+            row = conn.execute(
+                "SELECT COUNT(DISTINCT date) AS n_days FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
+            ).fetchone()
+        is_backfill = force or (int(row["n_days"] or 0) if row else 0) < 750
+        timeout_budget = (
+            max(300.0, AKSHARE_CALL_TIMEOUT_SECONDS * 12)
+            if is_backfill
+            else AKSHARE_CALL_TIMEOUT_SECONDS * (FETCH_RETRY_ATTEMPTS + 1) + 10.0
+        )
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                ensure_macro_fresh, conn, ttl_hours, backfill_years, force, required_date
+            ),
+            timeout=timeout_budget,
         )
 
 
@@ -695,11 +752,16 @@ async def async_ensure_fund_fresh(
     code: str,
     ttl_hours: float = DATA_CACHE_TTL_HOURS,
     force: bool = False,
+    required_date: Optional[str] = None,
 ) -> dict[str, Any]:
     loop_id = id(asyncio.get_running_loop())
     lock = _FUND_REFRESH_LOCKS.setdefault(loop_id, asyncio.Lock())
     async with lock:
-        return await asyncio.to_thread(ensure_fund_fresh, conn, code, ttl_hours, force)
+        timeout_budget = AKSHARE_CALL_TIMEOUT_SECONDS * (FETCH_RETRY_ATTEMPTS + 1) + 10.0
+        return await asyncio.wait_for(
+            asyncio.to_thread(ensure_fund_fresh, conn, code, ttl_hours, force, required_date),
+            timeout=timeout_budget,
+        )
 
 
 def ensure_research_dataset(
@@ -723,7 +785,9 @@ def ensure_research_dataset(
 
 def load_yield_wide(conn: sqlite3.Connection) -> pd.DataFrame:
     """Load wide daily macro table with Treasury, AAA MTN, Bank AAA, and Repo rates."""
-    df_y = pd.read_sql_query("SELECT * FROM bond_yields ORDER BY date", conn)
+    with db_lock():
+        df_y = pd.read_sql_query("SELECT * FROM bond_yields ORDER BY date", conn)
+        df_r = pd.read_sql_query("SELECT * FROM repo_rates ORDER BY date", conn)
     if df_y.empty:
         return pd.DataFrame()
     df_y["date"] = pd.to_datetime(df_y["date"])
@@ -742,7 +806,6 @@ def load_yield_wide(conn: sqlite3.Connection) -> pd.DataFrame:
 
     wide = pd.concat(frames, axis=1).sort_index()
 
-    df_r = pd.read_sql_query("SELECT * FROM repo_rates ORDER BY date", conn)
     if not df_r.empty:
         df_r["date"] = pd.to_datetime(df_r["date"])
         df_r = df_r.set_index("date").sort_index()
@@ -753,19 +816,21 @@ def load_yield_wide(conn: sqlite3.Connection) -> pd.DataFrame:
 
 def load_fund_nav(conn: sqlite3.Connection, code: str) -> pd.DataFrame:
     """Load a fund's sorted NAV dataframe."""
-    df = pd.read_sql_query(
-        "SELECT date, unit_nav, acc_nav, equity_return_pct, reinvested_nav, unit_money "
-        "FROM fund_nav WHERE code = ? ORDER BY date",
-        conn,
-        params=(str(code).strip(),),
-    )
+    with db_lock():
+        df = pd.read_sql_query(
+            "SELECT date, unit_nav, acc_nav, equity_return_pct, reinvested_nav, unit_money "
+            "FROM fund_nav WHERE code = ? ORDER BY date",
+            conn,
+            params=(str(code).strip(),),
+        )
     if not df.empty:
         df["date"] = pd.to_datetime(df["date"])
     return df
 
 
 def load_fund_meta_row(conn: sqlite3.Connection, code: str) -> Optional[dict[str, Any]]:
-    row = conn.execute("SELECT * FROM fund_meta WHERE code = ?", (str(code).strip(),)).fetchone()
+    with db_lock():
+        row = conn.execute("SELECT * FROM fund_meta WHERE code = ?", (str(code).strip(),)).fetchone()
     return dict(row) if row is not None else None
 
 

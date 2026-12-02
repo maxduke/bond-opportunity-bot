@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from src import handlers, jobs
+from src import config, handlers, jobs, market
 from src.database import (
     add_whitelist,
     create_rule,
@@ -18,11 +18,28 @@ from src.database import (
     get_rule,
     list_user_rules,
     set_briefing_mode,
+    set_rule_active,
 )
-from src.scoring import BondSnapshot, MacroOverview
+from src.formatters import format_daily_briefing_chunks
+from src.scoring import QUAL_EQUITY_HYBRID, QUAL_PURE_BOND, QUAL_UNVERIFIED, BondSnapshot, MacroOverview
 
 
-def _make_snap(code: str, name: str, score: float, level: str, risk: bool = False) -> BondSnapshot:
+def _make_snap(
+    code: str,
+    name: str,
+    score: float,
+    level: str,
+    risk: bool = False,
+    *,
+    raw_level: str | None = None,
+    knife_capped: bool = False,
+    qualification: str = QUAL_PURE_BOND,
+    equity_warning: str | None = None,
+    is_stale: bool = False,
+    stale_reasons: tuple[str, ...] = (),
+    nav_date: str = "2026-12-01",
+    macro_date: str = "2026-12-01",
+) -> BondSnapshot:
     return BondSnapshot(
         fund_code=code,
         fund_name=name,
@@ -30,15 +47,15 @@ def _make_snap(code: str, name: str, score: float, level: str, risk: bool = Fals
         bucket_label="中长纯债 / 信用",
         bench_tenor="tsy_y5",
         tenor_label="5Y国债",
-        nav_date="2026-12-01",
-        macro_date="2026-12-01",
+        nav_date=nav_date,
+        macro_date=macro_date,
         score=score,
-        raw_level=level,
+        raw_level=raw_level or level,
         effective_level=level,
-        knife_capped=False,
+        knife_capped=knife_capped,
         risk_flag=risk,
         risk_reasons=("低估负Carry追高",) if risk else (),
-        equity_warning=None,
+        equity_warning=equity_warning,
         yield_3y_score=18.0,
         yield_1y_score=10.0,
         carry_score=12.0,
@@ -58,6 +75,9 @@ def _make_snap(code: str, name: str, score: float, level: str, risk: bool = Fals
         nav_rsi14=52.0,
         unit_nav=1.08,
         reinv_nav=1.20,
+        qualification=qualification,
+        is_stale=is_stale,
+        stale_reasons=stale_reasons,
     )
 
 
@@ -114,7 +134,7 @@ def test_unauthorized_user_blocked(temp_db):
 
 
 def test_addbond_check_and_detail_callback(temp_db, monkeypatch):
-    async def fake_eval(fund_code, bucket=None, prev_snapshot=None, force_refresh=False):
+    async def fake_eval(fund_code, bucket=None, prev_snapshot=None, force_refresh=False, **kwargs):
         return (
             _make_snap(fund_code, "长盛盛裕纯债D", 68.5, "MODERATE"),
             {"is_pure_bond": True, "meta": {}},
@@ -134,12 +154,8 @@ def test_addbond_check_and_detail_callback(temp_db, monkeypatch):
     rid = rules[0]["id"]
     assert rules[0]["alert_baseline_score"] == 68.5
 
-    # Extract snapshot_id from inline button
-    last_text, last_kw = msg.replies[-1][0], msg.replies[-1][1]
-    # Note: edit_text was called on status_msg returned by reply_text
-    status_msg = msg  # verify rule + snapshot persisted
     # 2. /bondcheck <id> with higher score -> updates last_score, NOT alert_baseline_score
-    async def fake_eval_high(fund_code, bucket=None, prev_snapshot=None, force_refresh=False):
+    async def fake_eval_high(fund_code, bucket=None, prev_snapshot=None, force_refresh=False, **kwargs):
         return (
             _make_snap(fund_code, "长盛盛裕纯债D", 78.0, "STRONG"),
             {"is_pure_bond": True, "meta": {}},
@@ -170,10 +186,10 @@ def test_addbond_check_and_detail_callback(temp_db, monkeypatch):
 
 
 def test_addpresets_imports_nine_funds_idempotently(temp_db, monkeypatch):
-    async def fake_macro(conn, ttl_hours=6.0, backfill_years=4, force=False):
+    async def fake_macro(conn, ttl_hours=6.0, backfill_years=4, force=False, **kwargs):
         return {"refreshed": False, "n_days": 1000, "max_date": "2026-12-01"}
 
-    async def fake_eval(fund_code, bucket=None, prev_snapshot=None, force_refresh=False):
+    async def fake_eval(fund_code, bucket=None, prev_snapshot=None, force_refresh=False, **kwargs):
         return (
             _make_snap(fund_code, f"基金{fund_code}", 52.0, "WATCH"),
             {"is_pure_bond": True, "meta": {}},
@@ -188,7 +204,6 @@ def test_addpresets_imports_nine_funds_idempotently(temp_db, monkeypatch):
     asyncio.run(handlers.add_presets_command(upd, SimpleNamespace(args=[])))
     assert len(list_user_rules(1001, conn=temp_db)) == 9
 
-    # Running a second time skips all 9
     msg2 = _FakeMessage("/addpresets")
     upd2 = SimpleNamespace(effective_user=SimpleNamespace(id=1001), message=msg2, callback_query=None)
     asyncio.run(handlers.add_presets_command(upd2, SimpleNamespace(args=[])))
@@ -211,14 +226,17 @@ def test_daily_briefing_job_smart_trigger_dedup_and_failure_preserves_baseline(t
 
     fund_calls: list[str] = []
 
-    async def fake_macro(conn, ttl_hours=6.0, backfill_years=4, force=False):
+    async def fake_macro(conn, ttl_hours=6.0, backfill_years=4, force=False, **kwargs):
         return {"refreshed": False}
 
-    async def fake_fund(conn, code, ttl_hours=6.0, force=False):
+    async def fake_fund(conn, code, ttl_hours=6.0, force=False, **kwargs):
         fund_calls.append(code)
         return {"cached": True}
 
-    monkeypatch.setattr(jobs, "is_trading_day", lambda d: True)
+    async def fake_trading(d):
+        return True
+
+    monkeypatch.setattr(jobs, "async_is_trading_day", fake_trading)
     monkeypatch.setattr(jobs, "async_ensure_macro_fresh", fake_macro)
     monkeypatch.setattr(jobs, "async_ensure_fund_fresh", fake_fund)
     monkeypatch.setattr(jobs, "load_yield_wide", lambda conn: object())
@@ -226,7 +244,6 @@ def test_daily_briefing_job_smart_trigger_dedup_and_failure_preserves_baseline(t
     monkeypatch.setattr(jobs, "extract_macro_overview", lambda m: _make_overview())
     monkeypatch.setattr(jobs, "load_fund_meta_row", lambda conn, code: {"name": "长盛盛裕纯债D", "stock_pct": 0.0})
     monkeypatch.setattr(jobs, "load_fund_nav", lambda conn, code: SimpleNamespace(empty=False))
-    # 65.0 MODERATE crosses 1001's 60.0 threshold, does NOT cross 2002's 75.0 threshold
     monkeypatch.setattr(
         jobs,
         "evaluate_latest_snapshot",
@@ -241,14 +258,11 @@ def test_daily_briefing_job_smart_trigger_dedup_and_failure_preserves_baseline(t
     ctx = SimpleNamespace(bot=SimpleNamespace(send_message=fake_send), bot_data={})
     asyncio.run(jobs.daily_briefing_job(ctx))
 
-    # Deduplicated: 015736 fetched once even though 2 subscribers hold it
     assert fund_calls == ["015736"]
-    # Only 1001 triggered smart notification; 2002 remained silent and synchronized baseline
     assert [uid for uid, _ in sent] == [1001]
     assert get_rule(r1["id"], conn=temp_db)["alert_baseline_score"] == 65.0
     assert get_rule(r2["id"], conn=temp_db)["alert_baseline_score"] == 65.0
 
-    # Now test send failure preserves old baseline on trigger
     monkeypatch.setattr(
         jobs,
         "evaluate_latest_snapshot",
@@ -262,3 +276,190 @@ def test_daily_briefing_job_smart_trigger_dedup_and_failure_preserves_baseline(t
     asyncio.run(jobs.daily_briefing_job(ctx_fail))
     assert get_rule(r1["id"], conn=temp_db)["alert_baseline_score"] == 65.0
     assert get_rule(r2["id"], conn=temp_db)["alert_baseline_score"] == 65.0
+
+
+def test_stale_snapshot_and_knife_cap_and_dynamic_equity_disqualification(temp_db, monkeypatch):
+    set_briefing_mode(1001, "on", conn=temp_db)
+    # Rule starts falsely labeled is_pure_bond=1
+    r_stale = create_rule(
+        1001, "015736", "长盛盛裕纯债D", "mid_long_credit", True, 60.0,
+        score=50.0, level="WATCH", risk_flag=False, nav_date="2026-11-30", conn=temp_db
+    )
+    r_knife = create_rule(
+        1001, "007562", "景顺长城景泰纯利债券A", "mid_long_credit", True, 75.0,
+        score=50.0, level="WATCH", risk_flag=False, nav_date="2026-11-30", conn=temp_db
+    )
+    r_hybrid = create_rule(
+        1001, "110008", "易方达稳健收益债券B", "mid_long_credit", True, 60.0,
+        score=50.0, level="WATCH", risk_flag=False, nav_date="2026-11-30", conn=temp_db
+    )
+
+    async def fake_trading(d):
+        return True
+
+    async def fake_macro(conn, **kwargs):
+        return {"refreshed": True}
+
+    async def fake_fund(conn, code, **kwargs):
+        return {"cached": False}
+
+    def fake_eval(fund_code, **kwargs):
+        if fund_code == "015736":
+            return _make_snap(
+                "015736", "长盛盛裕纯债D", 88.0, "RARE",
+                is_stale=True, stale_reasons=("基金净值仍停留在 2026-12-01",),
+            )
+        if fund_code == "007562":
+            return _make_snap(
+                "007562", "景顺长城景泰纯利债券A", 100.0, "MODERATE",
+                raw_level="RARE", knife_capped=True,
+            )
+        return _make_snap(
+            "110008", "易方达稳健收益债券B", 82.0, "STRONG",
+            qualification=QUAL_EQUITY_HYBRID,
+            equity_warning="含权提示：最新披露股票仓位 18.0%，属固收+/二级债基，不参与纯债入场提醒",
+        )
+
+    monkeypatch.setattr(jobs, "async_is_trading_day", fake_trading)
+    monkeypatch.setattr(jobs, "async_ensure_macro_fresh", fake_macro)
+    monkeypatch.setattr(jobs, "async_ensure_fund_fresh", fake_fund)
+    monkeypatch.setattr(jobs, "load_yield_wide", lambda conn: object())
+    monkeypatch.setattr(jobs, "prepare_macro_features", lambda w: object())
+    monkeypatch.setattr(jobs, "extract_macro_overview", lambda m: _make_overview())
+    monkeypatch.setattr(jobs, "load_fund_meta_row", lambda conn, code: {"name": code, "stock_pct": 18.0 if code == "110008" else 0.0})
+    monkeypatch.setattr(jobs, "load_fund_nav", lambda conn, code: SimpleNamespace(empty=False))
+    monkeypatch.setattr(jobs, "evaluate_latest_snapshot", fake_eval)
+
+    sent: list[str] = []
+
+    async def fake_send(chat_id, text, **kwargs):
+        sent.append(text)
+
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=fake_send), bot_data={})
+    asyncio.run(jobs.daily_briefing_job(ctx))
+
+    assert len(sent) == 1
+    msg_txt = sent[0]
+    assert "今日达标配置窗口" not in msg_txt
+    assert "今日数据待更新" in msg_txt
+    assert "纯债资格提示" in msg_txt
+    # Stale rule baseline must NOT advance
+    assert get_rule(r_stale["id"], conn=temp_db)["alert_baseline_score"] == 50.0
+    # Knife-capped rule smart trigger must be None
+    assert jobs.evaluate_smart_trigger(r_knife, fake_eval("007562")) is None
+    # Dynamic qualification updated DB rule to is_pure_bond=0
+    assert get_rule(r_hybrid["id"], conn=temp_db)["is_pure_bond"] == 0
+
+
+def test_mid_job_unsubscription_and_rule_pause_aborts_send(temp_db, monkeypatch):
+    set_briefing_mode(1001, "on", conn=temp_db)
+    r1 = create_rule(
+        1001, "015736", "长盛盛裕纯债D", "mid_long_credit", True, 60.0,
+        score=50.0, level="WATCH", risk_flag=False, nav_date="2026-11-30", conn=temp_db
+    )
+
+    async def fake_trading(d):
+        return True
+
+    async def fake_macro(conn, **kwargs):
+        return {"refreshed": True}
+
+    async def fake_fund(conn, code, **kwargs):
+        # User disables briefing mid-flight while fund is refreshing
+        set_briefing_mode(1001, "off", conn=temp_db)
+        set_rule_active(r1["id"], False, conn=temp_db)
+        return {"cached": False}
+
+    monkeypatch.setattr(jobs, "async_is_trading_day", fake_trading)
+    monkeypatch.setattr(jobs, "async_ensure_macro_fresh", fake_macro)
+    monkeypatch.setattr(jobs, "async_ensure_fund_fresh", fake_fund)
+    monkeypatch.setattr(jobs, "load_yield_wide", lambda conn: object())
+    monkeypatch.setattr(jobs, "prepare_macro_features", lambda w: object())
+    monkeypatch.setattr(jobs, "extract_macro_overview", lambda m: _make_overview())
+    monkeypatch.setattr(jobs, "load_fund_meta_row", lambda conn, code: {"name": code, "stock_pct": 0.0})
+    monkeypatch.setattr(jobs, "load_fund_nav", lambda conn, code: SimpleNamespace(empty=False))
+    monkeypatch.setattr(
+        jobs, "evaluate_latest_snapshot",
+        lambda **kwargs: _make_snap("015736", "长盛盛裕纯债D", 75.0, "STRONG"),
+    )
+
+    sent: list[str] = []
+
+    async def fake_send(chat_id, text, **kwargs):
+        sent.append(text)
+
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=fake_send), bot_data={})
+    asyncio.run(jobs.daily_briefing_job(ctx))
+
+    assert sent == []
+    assert get_rule(r1["id"], conn=temp_db)["alert_baseline_score"] == 50.0
+
+
+def test_50_rules_split_under_telegram_limit_and_partial_failure_keeps_baseline(temp_db, monkeypatch):
+    set_briefing_mode(1001, "on", conn=temp_db)
+    items = []
+    rules_created = []
+    for i in range(1, 51):
+        code = f"{i:06d}"
+        r = create_rule(
+            1001, code, f"测试长期纯债基金{i:02d}", "mid_long_credit", True, 60.0,
+            score=50.0, level="WATCH", risk_flag=False, nav_date="2026-11-30", conn=temp_db
+        )
+        rules_created.append(r)
+        items.append((r, _make_snap(code, f"测试长期纯债基金{i:02d}", 65.0, "MODERATE"), None))
+
+    chunks = format_daily_briefing_chunks(_make_overview(), items, [])
+    assert len(chunks) >= 2
+    assert all(len(c) <= 3800 for c in chunks)
+
+    # Simulate partial send failure on chunk #2 inside daily_briefing_job
+    async def fake_trading(d):
+        return True
+
+    async def fake_macro(conn, **kwargs):
+        return {"refreshed": False}
+
+    async def fake_fund(conn, code, **kwargs):
+        return {"cached": True}
+
+    monkeypatch.setattr(jobs, "async_is_trading_day", fake_trading)
+    monkeypatch.setattr(jobs, "async_ensure_macro_fresh", fake_macro)
+    monkeypatch.setattr(jobs, "async_ensure_fund_fresh", fake_fund)
+    monkeypatch.setattr(jobs, "load_yield_wide", lambda conn: object())
+    monkeypatch.setattr(jobs, "prepare_macro_features", lambda w: object())
+    monkeypatch.setattr(jobs, "extract_macro_overview", lambda m: _make_overview())
+    monkeypatch.setattr(jobs, "load_fund_meta_row", lambda conn, code: {"name": f"测试长期纯债基金{int(code):02d}", "stock_pct": 0.0})
+    monkeypatch.setattr(jobs, "load_fund_nav", lambda conn, code: SimpleNamespace(empty=False))
+    monkeypatch.setattr(
+        jobs, "evaluate_latest_snapshot",
+        lambda fund_code, fund_name, **kwargs: _make_snap(fund_code, fund_name, 65.0, "MODERATE"),
+    )
+
+    calls = 0
+
+    async def partial_fail_send(chat_id, text, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("chunk 2 failed")
+
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=partial_fail_send), bot_data={})
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert calls == 2
+    assert get_rule(rules_created[0]["id"], conn=temp_db)["alert_baseline_score"] == 50.0
+
+
+def test_calendar_coverage_warning_and_dotenv_loader(tmp_path, monkeypatch):
+    monkeypatch.setattr(market, "LOCAL_CALENDAR_COVERAGE_END", date(2026, 10, 7))
+    monkeypatch.setattr(market, "_load_remote_trade_days", lambda: {date(2026, 12, 31)})
+    warn = asyncio.run(market.async_check_calendar_coverage(warn_days=30, today_date=date(2026, 12, 15)))
+    assert warn is not None and "2026-12-31" in warn
+
+    env_file = tmp_path / ".env"
+    env_file.write_text('FOO_TEST_KEY="from_file"\nALREADY_SET_KEY=ignored\n# comment\n', encoding="utf-8")
+    monkeypatch.delenv("FOO_TEST_KEY", raising=False)
+    monkeypatch.setenv("ALREADY_SET_KEY", "from_env")
+    config._load_dotenv(env_file)
+    assert config.os.environ["FOO_TEST_KEY"] == "from_file"
+    assert config.os.environ["ALREADY_SET_KEY"] == "from_env"
+

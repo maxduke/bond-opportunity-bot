@@ -29,7 +29,9 @@ from src.bond_data import (  # noqa: E402
 from src.presets import get_bucket_meta  # noqa: E402
 from src.scoring import (  # noqa: E402
     LEVELS,
+    QUAL_PURE_BOND,
     compute_scored_panel,
+    is_opportunity_eligible,
     prepare_macro_features,
     rolling_percentile,
     wilder_rsi,
@@ -224,22 +226,25 @@ def build_research_panel(
     panel["f_credit_spread"] = panel["credit_3y_bps"]
     panel["f_credit_spread_pct_3y"] = panel["credit_3y_pct_3y"]
 
-    # Forward returns, forward 63d max drawdown, and underwater days in next 63d
+    # Forward returns, forward 63d max drawdown, and underwater days using T+1 tradable NAV:
+    # A 21:30 signal on day t executes at day t+1 closing NAV (nav_arr[i + 1]).
     nav_arr = panel["reinvested_nav"].to_numpy(dtype=float)
     for h in (21, 63, 126, 252):
         fwd = np.full(len(nav_arr), np.nan)
-        for i in range(len(nav_arr) - h):
-            if nav_arr[i] > 0 and nav_arr[i + h] > 0:
-                fwd[i] = ((nav_arr[i + h] / nav_arr[i]) ** (252.0 / h) - 1.0) * 100.0
+        for i in range(len(nav_arr) - 1 - h):
+            entry = nav_arr[i + 1]
+            exit_ = nav_arr[i + 1 + h]
+            if entry > 0 and exit_ > 0:
+                fwd[i] = ((exit_ / entry) ** (252.0 / h) - 1.0) * 100.0
         panel[f"fwd_ann_{h}d"] = fwd
 
     fwd_mdd63 = np.full(len(nav_arr), np.nan)
     uw_days63 = np.full(len(nav_arr), np.nan)
-    for i in range(len(nav_arr) - 63):
-        window = nav_arr[i : i + 64]
+    for i in range(len(nav_arr) - 1 - 63):
+        window = nav_arr[i + 1 : i + 1 + 64]
         peaks = np.maximum.accumulate(window)
         fwd_mdd63[i] = float(np.min(window / peaks - 1.0)) * 100.0
-        uw_days63[i] = float(np.sum(window[1:] < nav_arr[i]))
+        uw_days63[i] = float(np.sum(window[1:] < nav_arr[i + 1]))
     panel["fwd_mdd_63d"] = fwd_mdd63
     panel["uw_days_63d"] = uw_days63
 
@@ -329,6 +334,20 @@ def run_single_factor_analysis(panels: dict[str, pd.DataFrame]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _valid_rate(series: pd.Series, predicate) -> float:
+    valid = series.dropna()
+    if valid.empty:
+        return np.nan
+    return float(predicate(valid).mean() * 100.0)
+
+
+def _valid_pair_rate(df: pd.DataFrame, col_a: str, col_b: str, predicate) -> float:
+    valid = df[df[col_a].notna() & df[col_b].notna()]
+    if valid.empty:
+        return np.nan
+    return float(predicate(valid).mean() * 100.0)
+
+
 def evaluate_v2_monotonicity(panels: dict[str, pd.DataFrame]) -> pd.DataFrame:
     """Evaluate frozen V2 5-level monotonicity across full sample and two sub-periods."""
     pure_codes = [c for c in EXTENDED_PURE_CODES if c in panels]
@@ -357,11 +376,11 @@ def evaluate_v2_monotonicity(panels: dict[str, pd.DataFrame]) -> pd.DataFrame:
                     "count": n,
                     "pct": (n / total_n * 100.0) if total_n else 0.0,
                     "fwd_ann_63d": g["fwd_ann_63d"].mean() if n else np.nan,
-                    "win_63d_pct": (g["fwd_ann_63d"] > 0).mean() * 100.0 if g["fwd_ann_63d"].notna().any() else np.nan,
+                    "win_63d_pct": _valid_rate(g["fwd_ann_63d"], lambda s: s > 0),
                     "fwd_ann_126d": g["fwd_ann_126d"].mean() if n else np.nan,
                     "fwd_ann_252d": g["fwd_ann_252d"].mean() if n else np.nan,
                     "fwd_mdd_63d": g["fwd_mdd_63d"].mean() if n else np.nan,
-                    "p_dd_gt_05": (g["fwd_mdd_63d"] < -0.5).mean() * 100.0 if g["fwd_mdd_63d"].notna().any() else np.nan,
+                    "p_dd_gt_05": _valid_rate(g["fwd_mdd_63d"], lambda s: s < -0.5),
                 }
             )
     return pd.DataFrame(rows)
@@ -376,9 +395,24 @@ def run_lump_sum_entry_quality(panels: dict[str, pd.DataFrame]) -> pd.DataFrame:
     )
     all_ev = all_ev[all_ev["score"].notna()].copy()
 
+    eligible_75 = pd.Series(
+        [
+            is_opportunity_eligible(float(s), str(lvl), 75.0, QUAL_PURE_BOND, False)
+            for s, lvl in zip(all_ev["score"], all_ev["effective_level"])
+        ],
+        index=all_ev.index,
+    )
+    eligible_60 = pd.Series(
+        [
+            is_opportunity_eligible(float(s), str(lvl), 60.0, QUAL_PURE_BOND, False)
+            for s, lvl in zip(all_ev["score"], all_ev["effective_level"])
+        ],
+        index=all_ev.index,
+    )
+
     cohorts = (
-        ("STRONG+ (>=75, 无飞刀)", all_ev["effective_level"].isin(["STRONG", "RARE"])),
-        ("MODERATE+ (>=60)", all_ev["effective_level"].isin(["MODERATE", "STRONG", "RARE"])),
+        ("STRONG+ (>=75, 无飞刀)", eligible_75),
+        ("MODERATE+ (>=60)", eligible_60),
         ("WATCH+ (>=45)", all_ev["effective_level"].isin(["WATCH", "MODERATE", "STRONG", "RARE"])),
         ("全样本基准 (All Days)", pd.Series(True, index=all_ev.index)),
         ("低风险正常日 (Normal)", ~all_ev["risk_flag"]),
@@ -397,12 +431,12 @@ def run_lump_sum_entry_quality(panels: dict[str, pd.DataFrame]) -> pd.DataFrame:
                 "fwd_63d": g["fwd_ann_63d"].mean() if n else np.nan,
                 "fwd_126d": g["fwd_ann_126d"].mean() if n else np.nan,
                 "fwd_252d": g["fwd_ann_252d"].mean() if n else np.nan,
-                "win_63d_pct": (g["fwd_ann_63d"] > 0).mean() * 100.0 if g["fwd_ann_63d"].notna().any() else np.nan,
+                "win_63d_pct": _valid_rate(g["fwd_ann_63d"], lambda s: s > 0),
                 "avg_mdd_63d": g["fwd_mdd_63d"].mean() if n else np.nan,
-                "p_mdd_lt_05": (g["fwd_mdd_63d"] < -0.5).mean() * 100.0 if g["fwd_mdd_63d"].notna().any() else np.nan,
-                "p_dd_gt_1mvol": (g["fwd_mdd_63d"].abs() > g["monthly_vol_pct"]).mean() * 100.0
-                if g["fwd_mdd_63d"].notna().any()
-                else np.nan,
+                "p_mdd_lt_05": _valid_rate(g["fwd_mdd_63d"], lambda s: s < -0.5),
+                "p_dd_gt_1mvol": _valid_pair_rate(
+                    g, "fwd_mdd_63d", "monthly_vol_pct", lambda d: d["fwd_mdd_63d"].abs() > d["monthly_vol_pct"]
+                ),
                 "uw_days_63d": g["uw_days_63d"].mean() if n else np.nan,
             }
         )
@@ -450,6 +484,7 @@ def run_risk_rotation_backtest(
                 lvl_prev = str(ev["effective_level"].iloc[i - 1])
                 bond_ret = float(ev["reinvested_nav"].iloc[i] / ev["reinvested_nav"].iloc[i - 1] - 1.0)
 
+                # Realize return for current day i using state settled at close of i-1 (T+1 settlement)
                 if state == "BOND":
                     bond_days += 1
                     day_ret = bond_ret
@@ -532,10 +567,8 @@ def run_risk_warning_episodes(panels: dict[str, pd.DataFrame]) -> tuple[pd.DataF
     summary_rows = []
     for flagged, label in ((True, "风险预警触发 (RISK_ON)"), (False, "正常状态 (NORMAL)")):
         g = all_ev[all_ev["risk_flag"] == flagged]
-        excess_prob = (
-            (g["fwd_mdd_63d"].abs() > g["monthly_vol_pct"]).mean() * 100.0
-            if g["fwd_mdd_63d"].notna().any()
-            else np.nan
+        excess_prob = _valid_pair_rate(
+            g, "fwd_mdd_63d", "monthly_vol_pct", lambda d: d["fwd_mdd_63d"].abs() > d["monthly_vol_pct"]
         )
         summary_rows.append(
             {
@@ -644,9 +677,14 @@ def generate_report(conn: sqlite3.Connection) -> str:
         f"（共 `{len(wide)}` 个交易日）；严格 Point-in-Time 因果对齐，评估窗口 `{EVAL_START}` 起（2018 年作预热窗）。"
     )
     sections.append(
+        "- **成交口径（T+1 可成交净值）**: 鉴于每日 `21:30` 发布当日评分信号，场外申购最早按 **下一交易日（`t+1`）收盘净值** 成交，"
+        "所有前瞻收益率、最大回撤及水下天数均以 `t+1` 收盘净值为买入起点；汇总样本单位为「**基金 × 交易日**」，"
+        "所有胜率与回撤概率分母均严格剔除不足窗口长度或缺失波动率的无效观测。"
+    )
+    sections.append(
         "- **固化模型**: V2 宏观利率+信用利差锚定评分（`src/scoring.py` 单一真源）："
         "3Y国债分位(25) + 1Y国债分位(15) + Carry利差(20) + AAA信用利差(15) + 收益率偏离MA60(15) + 5日净值企稳(10)，"
-        "叠加防接飞刀封顶与低噪音战术风险预警。"
+        "叠加防接飞刀封顶与低噪音战术风险预警。全样本中 `RARE` 仅占约 1.6%（主要集中于 2020-09/10 熊尾），中期 252 日收益仍显优但 63 日均值受当时二次探底拖累。"
     )
 
     sections.append("\n## Part A: 基金画像与实证久期回归校准\n")

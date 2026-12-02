@@ -7,9 +7,14 @@ import numpy as np
 import pandas as pd
 
 from src.scoring import (
+    QUAL_EQUITY_HYBRID,
+    QUAL_PURE_BOND,
+    QUAL_UNVERIFIED,
+    classify_fund_qualification,
     compute_scored_panel,
     evaluate_latest_snapshot,
     extract_macro_overview,
+    is_opportunity_eligible,
     lin_score,
     prepare_macro_features,
     rolling_percentile,
@@ -150,3 +155,44 @@ def test_delta_attribution_and_macro_overview():
     assert overview.tsy_y10 is not None
     assert overview.credit_3y_bps is not None
     assert overview.fdr007_ma20 is not None
+
+
+def test_unified_eligibility_and_three_state_qualification():
+    assert classify_fund_qualification(0.0, True) == (QUAL_PURE_BOND, None)
+    q_eq, w_eq = classify_fund_qualification(18.0, True)
+    assert q_eq == QUAL_EQUITY_HYBRID and "18.0%" in w_eq
+    q_unv, w_unv = classify_fund_qualification(None, None)
+    assert q_unv == QUAL_UNVERIFIED and "待确认" in w_unv
+    q_pre, _ = classify_fund_qualification(None, False)
+    assert q_pre == QUAL_EQUITY_HYBRID
+
+    # Score 100 capped to MODERATE must NOT pass min_score=75 (requires STRONG)
+    assert is_opportunity_eligible(100.0, "MODERATE", 75.0, QUAL_PURE_BOND, is_stale=False) is False
+    # Score 78 STRONG passes 75 only when pure_bond & fresh
+    assert is_opportunity_eligible(78.0, "STRONG", 75.0, QUAL_PURE_BOND, is_stale=False) is True
+    assert is_opportunity_eligible(78.0, "STRONG", 75.0, QUAL_PURE_BOND, is_stale=True) is False
+    assert is_opportunity_eligible(78.0, "STRONG", 75.0, QUAL_EQUITY_HYBRID, is_stale=False) is False
+    assert is_opportunity_eligible(78.0, "STRONG", 75.0, QUAL_UNVERIFIED, is_stale=False) is False
+
+
+def test_evaluate_latest_snapshot_marks_stale_expected_date():
+    wide = _make_synthetic_macro(820)
+    macro_df = prepare_macro_features(wide)
+    nav_df = _make_nav(wide["date"])
+    last_dt = wide["date"].iloc[-1].strftime("%Y-%m-%d")
+    future_dt = (wide["date"].iloc[-1] + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+    fresh_snap = evaluate_latest_snapshot(
+        "015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_df,
+        stock_pct=0.0, expected_date=last_dt,
+    )
+    assert fresh_snap.is_stale is False
+    assert fresh_snap.qualification == QUAL_PURE_BOND
+
+    stale_snap = evaluate_latest_snapshot(
+        "015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_df,
+        stock_pct=0.0, expected_date=future_dt,
+    )
+    assert stale_snap.is_stale is True
+    assert len(stale_snap.stale_reasons) == 2
+

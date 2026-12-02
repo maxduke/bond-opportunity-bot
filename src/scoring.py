@@ -24,6 +24,55 @@ LEVEL_RANK: dict[str, int] = {name: idx for idx, (_, name, _) in enumerate(LEVEL
 
 EQUITY_WARNING_PCT = 2.0
 
+QUAL_PURE_BOND = "pure_bond"
+QUAL_EQUITY_HYBRID = "equity_hybrid"
+QUAL_UNVERIFIED = "unverified"
+
+
+def classify_fund_qualification(
+    stock_pct: Optional[float],
+    preset_is_pure: Optional[bool] = None,
+) -> tuple[str, Optional[str]]:
+    """Classify pure-bond eligibility dynamically from latest stock disclosure and preset."""
+    if stock_pct is not None and math.isfinite(stock_pct):
+        if stock_pct > EQUITY_WARNING_PCT:
+            return (
+                QUAL_EQUITY_HYBRID,
+                f"含权提示：最新披露股票仓位 {stock_pct:.1f}%，属固收+/二级债基，不参与纯债入场提醒",
+            )
+        if preset_is_pure is False:
+            return (
+                QUAL_EQUITY_HYBRID,
+                "含权提示：预设标注为非纯债/含权基金，不参与纯债入场提醒",
+            )
+        return (QUAL_PURE_BOND, None)
+
+    if preset_is_pure is False:
+        return (
+            QUAL_EQUITY_HYBRID,
+            "含权提示：预设标注为非纯债/含权基金，不参与纯债入场提醒",
+        )
+    return (
+        QUAL_UNVERIFIED,
+        "资格待确认：暂未获取到最新股票仓位披露，暂不参与纯债入场提醒",
+    )
+
+
+def is_opportunity_eligible(
+    score: float,
+    effective_level: str,
+    min_score: float,
+    qualification: str = QUAL_PURE_BOND,
+    is_stale: bool = False,
+) -> bool:
+    """Single source of truth for pure-bond threshold eligibility across runtime & backtest."""
+    if is_stale or qualification != QUAL_PURE_BOND:
+        return False
+    if not math.isfinite(score) or score < float(min_score):
+        return False
+    required_level = classify_level(float(min_score))
+    return LEVEL_RANK.get(str(effective_level), 0) >= LEVEL_RANK.get(required_level, 0)
+
 
 @dataclass(frozen=True)
 class MacroOverview:
@@ -88,11 +137,15 @@ class BondSnapshot:
     prev_score: Optional[float] = None
     score_delta: Optional[float] = None
     factor_deltas: Optional[dict[str, float]] = None
+    qualification: str = QUAL_PURE_BOND
+    is_stale: bool = False
+    stale_reasons: tuple[str, ...] = ()
 
     def to_breakdown_dict(self) -> dict[str, Any]:
         """Serialize complete snapshot metrics to a JSON-safe dictionary."""
         data = asdict(self)
         data["risk_reasons"] = list(self.risk_reasons)
+        data["stale_reasons"] = list(self.stale_reasons)
         return data
 
 
@@ -334,6 +387,8 @@ def evaluate_latest_snapshot(
     nav_df: pd.DataFrame,
     macro_df: pd.DataFrame,
     stock_pct: Optional[float] = None,
+    preset_is_pure: Optional[bool] = None,
+    expected_date: Optional[str] = None,
     prev_snapshot: Optional[dict[str, Any]] = None,
 ) -> BondSnapshot:
     """Evaluate the latest available trading day for a fund and return BondSnapshot."""
@@ -358,11 +413,15 @@ def evaluate_latest_snapshot(
     else:
         macro_date_str = nav_date_str
 
-    equity_warning = None
-    if stock_pct is not None and math.isfinite(stock_pct) and stock_pct > EQUITY_WARNING_PCT:
-        equity_warning = (
-            f"含权提示：最新披露股票仓位 {stock_pct:.1f}%，属固收+/二级债基，纯债利率模型参考性有限"
-        )
+    qualification, equity_warning = classify_fund_qualification(stock_pct, preset_is_pure=preset_is_pure)
+
+    stale_list: list[str] = []
+    if expected_date:
+        if nav_date_str < expected_date:
+            stale_list.append(f"基金净值仍停留在 {nav_date_str}（待更新至 {expected_date}）")
+        if macro_date_str < expected_date:
+            stale_list.append(f"中债曲线仍停留在 {macro_date_str}（待更新至 {expected_date}）")
+    is_stale = bool(stale_list)
 
     score_val = round(float(last["score"]), 1)
     y3_s = round(float(last["yield_3y_score"]), 1)
@@ -438,4 +497,7 @@ def evaluate_latest_snapshot(
         prev_score=prev_score,
         score_delta=score_delta,
         factor_deltas=factor_deltas,
+        qualification=qualification,
+        is_stale=is_stale,
+        stale_reasons=tuple(stale_list),
     )

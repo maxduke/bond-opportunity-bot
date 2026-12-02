@@ -41,7 +41,7 @@ from .database import (
 )
 from .formatters import (
     format_check_summary,
-    format_daily_briefing,
+    format_daily_briefing_chunks,
     format_macro_overview,
     format_rule_list_page,
     format_snapshot_detail,
@@ -54,6 +54,7 @@ from .presets import (
     infer_bucket,
 )
 from .scoring import (
+    QUAL_PURE_BOND,
     BondSnapshot,
     evaluate_latest_snapshot,
     extract_macro_overview,
@@ -99,12 +100,18 @@ async def evaluate_fund_for_rule(
     bucket: Optional[str] = None,
     prev_snapshot: Optional[dict[str, Any]] = None,
     force_refresh: bool = False,
+    expected_date: Optional[str] = None,
+    required_date: Optional[str] = None,
 ) -> tuple[BondSnapshot, dict[str, Any], Any]:
     """Refresh macro/fund cache if needed and evaluate latest BondSnapshot."""
     conn = get_db()
     ttl = 0.0 if force_refresh else DATA_CACHE_TTL_HOURS
-    await async_ensure_macro_fresh(conn, ttl_hours=ttl, force=force_refresh)
-    await async_ensure_fund_fresh(conn, fund_code, ttl_hours=ttl, force=force_refresh)
+    await async_ensure_macro_fresh(
+        conn, ttl_hours=ttl, force=force_refresh, required_date=required_date
+    )
+    await async_ensure_fund_fresh(
+        conn, fund_code, ttl_hours=ttl, force=force_refresh, required_date=required_date
+    )
 
     meta = await asyncio.to_thread(load_fund_meta_row, conn, fund_code)
     nav_df = await asyncio.to_thread(load_fund_nav, conn, fund_code)
@@ -124,12 +131,6 @@ async def evaluate_fund_for_rule(
                 (meta or {}).get("benchmark_text"),
             )
 
-    is_pure = True
-    if preset is not None and not preset.is_pure_bond:
-        is_pure = False
-    elif stock_pct is not None and float(stock_pct) > 2.0:
-        is_pure = False
-
     snap = evaluate_latest_snapshot(
         fund_code=fund_code,
         fund_name=fund_name,
@@ -137,8 +138,11 @@ async def evaluate_fund_for_rule(
         nav_df=nav_df,
         macro_df=macro_df,
         stock_pct=float(stock_pct) if stock_pct is not None else None,
+        preset_is_pure=(preset.is_pure_bond if preset is not None else None),
+        expected_date=expected_date,
         prev_snapshot=prev_snapshot,
     )
+    is_pure = snap.qualification == QUAL_PURE_BOND
     return snap, {"is_pure_bond": is_pure, "meta": meta or {}}, extract_macro_overview(macro_df)
 
 
@@ -401,7 +405,14 @@ async def check_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 rule["fund_code"], bucket=rule["bucket"], prev_snapshot=prev_snap
             )
             update_rule_observation(
-                rule_id, snap.score, snap.effective_level, snap.risk_flag, snap.nav_date, snap.fund_name, conn=conn
+                rule_id,
+                snap.score,
+                snap.effective_level,
+                snap.risk_flag,
+                snap.nav_date,
+                snap.fund_name,
+                is_pure_bond=(snap.qualification == QUAL_PURE_BOND),
+                conn=conn,
             )
             snap_id = save_snapshot(rule_id, user_id, snap, is_alert=False, conn=conn)
             text, markup = format_check_summary(rule_id, snap, snapshot_id=snap_id, min_score=float(rule["min_score"]))
@@ -429,17 +440,26 @@ async def check_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if overview is None and ov is not None:
                 overview = ov
             update_rule_observation(
-                rule["id"], snap.score, snap.effective_level, snap.risk_flag, snap.nav_date, snap.fund_name, conn=conn
+                rule["id"],
+                snap.score,
+                snap.effective_level,
+                snap.risk_flag,
+                snap.nav_date,
+                snap.fund_name,
+                is_pure_bond=(snap.qualification == QUAL_PURE_BOND),
+                conn=conn,
             )
             save_snapshot(rule["id"], user_id, snap, is_alert=False, conn=conn)
             evaluated.append((rule, snap, None))
         except Exception as exc:
             failed.append((rule, str(exc)))
 
-    text = format_daily_briefing(
+    chunks = format_daily_briefing_chunks(
         overview, evaluated, failed, header_tag="🔎 <b>手动批量评分查询（不推进告警基线）</b>"
     )
-    await msg.edit_text(text, parse_mode=ParseMode.HTML)
+    await msg.edit_text(chunks[0], parse_mode=ParseMode.HTML)
+    for extra in chunks[1:]:
+        await update.message.reply_text(extra, parse_mode=ParseMode.HTML)
 
 
 @_require_whitelist
@@ -478,6 +498,16 @@ async def toggle_rule_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             baseline_level=snap.effective_level,
             baseline_risk_flag=snap.risk_flag,
             nav_date=snap.nav_date,
+            conn=conn,
+        )
+        update_rule_observation(
+            rule_id,
+            snap.score,
+            snap.effective_level,
+            snap.risk_flag,
+            snap.nav_date,
+            snap.fund_name,
+            is_pure_bond=(snap.qualification == QUAL_PURE_BOND),
             conn=conn,
         )
         save_snapshot(rule_id, user_id, snap, is_alert=False, conn=conn)
@@ -606,7 +636,14 @@ async def bond_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 rule["fund_code"], bucket=rule["bucket"], prev_snapshot=prev_snap
             )
             update_rule_observation(
-                rule_id, snap.score, snap.effective_level, snap.risk_flag, snap.nav_date, snap.fund_name, conn=conn
+                rule_id,
+                snap.score,
+                snap.effective_level,
+                snap.risk_flag,
+                snap.nav_date,
+                snap.fund_name,
+                is_pure_bond=(snap.qualification == QUAL_PURE_BOND),
+                conn=conn,
             )
             snap_id = save_snapshot(rule_id, user_id, snap, is_alert=False, conn=conn)
             text, markup = format_check_summary(rule_id, snap, snapshot_id=snap_id, min_score=float(rule["min_score"]))
@@ -630,6 +667,16 @@ async def bond_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 baseline_level=snap.effective_level,
                 baseline_risk_flag=snap.risk_flag,
                 nav_date=snap.nav_date,
+                conn=conn,
+            )
+            update_rule_observation(
+                rule_id,
+                snap.score,
+                snap.effective_level,
+                snap.risk_flag,
+                snap.nav_date,
+                snap.fund_name,
+                is_pure_bond=(snap.qualification == QUAL_PURE_BOND),
                 conn=conn,
             )
             save_snapshot(rule_id, user_id, snap, is_alert=False, conn=conn)

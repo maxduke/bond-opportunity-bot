@@ -20,22 +20,28 @@ from .bond_data import (
 )
 from .config import ADMIN_USER_ID, DATA_CACHE_TTL_HOURS
 from .database import (
+    get_briefing_mode,
     get_db,
     get_latest_snapshot,
+    get_rule,
+    is_whitelisted,
     list_briefing_subscribers,
     list_user_rules,
     save_snapshot,
     update_rule_baseline,
     update_rule_observation,
 )
-from .formatters import format_daily_briefing
-from .market import is_trading_day
+from .formatters import format_daily_briefing_chunks
+from .market import async_is_trading_day
 from .presets import get_bond_preset, infer_bucket
 from .scoring import (
     LEVEL_RANK,
+    QUAL_PURE_BOND,
     BondSnapshot,
+    classify_level,
     evaluate_latest_snapshot,
     extract_macro_overview,
+    is_opportunity_eligible,
     prepare_macro_features,
 )
 
@@ -44,29 +50,50 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 def evaluate_smart_trigger(rule: dict[str, Any], snap: BondSnapshot) -> Optional[str]:
-    """Determine whether a rule merits a smart-mode push notification."""
-    if not bool(rule.get("is_pure_bond", 1)):
-        # Secondary / equity-hybrid funds still warn on risk transitions, never pure-bond entry alerts
-        base_risk = rule.get("alert_baseline_risk_flag")
-        if base_risk is not None and bool(base_risk) != snap.risk_flag:
-            return "风险状态变化"
+    """Determine whether a fresh rule snapshot merits a smart-mode push notification."""
+    if snap.is_stale:
+        return None
+
+    base_risk = rule.get("alert_baseline_risk_flag")
+    if snap.qualification != QUAL_PURE_BOND:
+        if base_risk is None:
+            return "触发风险预警" if snap.risk_flag else None
+        if not bool(base_risk) and snap.risk_flag:
+            return "进入风险预警"
+        if bool(base_risk) and not snap.risk_flag:
+            return "风险预警解除"
         return None
 
     min_score = float(rule["min_score"])
     base_score = rule.get("alert_baseline_score")
     base_level = rule.get("alert_baseline_level")
-    base_risk = rule.get("alert_baseline_risk_flag")
+
+    cur_eligible = is_opportunity_eligible(
+        snap.score,
+        snap.effective_level,
+        min_score,
+        qualification=snap.qualification,
+        is_stale=snap.is_stale,
+    )
+    if base_score is None:
+        base_eligible = False
+    else:
+        b_score = float(base_score)
+        b_level = str(base_level or classify_level(b_score))
+        base_eligible = is_opportunity_eligible(
+            b_score, b_level, min_score, qualification=QUAL_PURE_BOND, is_stale=False
+        )
 
     reasons: list[str] = []
     if base_score is None:
-        if snap.score >= min_score:
+        if cur_eligible:
             reasons.append("首次达标")
     else:
-        if float(base_score) < min_score <= snap.score:
+        if not base_eligible and cur_eligible:
             reasons.append("跨阈值达标")
 
-    if base_level is not None:
-        if LEVEL_RANK.get(snap.effective_level, 0) > LEVEL_RANK.get(str(base_level), 0) and snap.score >= min_score:
+    if cur_eligible and base_level is not None:
+        if LEVEL_RANK.get(snap.effective_level, 0) > LEVEL_RANK.get(str(base_level), 0):
             reasons.append(f"等级升至 {snap.effective_level}")
 
     if base_risk is None:
@@ -84,7 +111,7 @@ def evaluate_smart_trigger(rule: dict[str, Any], snap: BondSnapshot) -> Optional
 async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Run daily scheduled briefing across whitelisted subscribers with per-fund deduplication."""
     now = datetime.now(SHANGHAI_TZ)
-    trading = is_trading_day(now.date())
+    trading = await async_is_trading_day(now.date())
     if trading is False:
         logger.info("非交易日 (%s)，跳过债基简报。", now.date())
         return
@@ -101,13 +128,16 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 logger.warning("通知管理员日历异常失败: %s", exc)
         return
 
+    today_iso = now.date().isoformat()
     conn = get_db()
     subscribers = list_briefing_subscribers(conn=conn)
     if not subscribers:
         return
 
     try:
-        await async_ensure_macro_fresh(conn, ttl_hours=DATA_CACHE_TTL_HOURS)
+        await async_ensure_macro_fresh(
+            conn, ttl_hours=DATA_CACHE_TTL_HOURS, required_date=today_iso
+        )
         wide = await asyncio.to_thread(load_yield_wide, conn)
         macro_df = prepare_macro_features(wide)
         overview = extract_macro_overview(macro_df)
@@ -123,7 +153,6 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 pass
         return
 
-    # Gather all active rules per subscriber and deduplicate fund_code refreshes
     user_rules: dict[int, list[dict[str, Any]]] = {}
     unique_codes: set[str] = set()
     for sub in subscribers:
@@ -137,11 +166,12 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not unique_codes:
         return
 
-    # Refresh and cache raw fund data once per unique code
     fund_cache: dict[str, tuple[Optional[dict[str, Any]], Any, Optional[str]]] = {}
     for code in sorted(unique_codes):
         try:
-            await async_ensure_fund_fresh(conn, code, ttl_hours=DATA_CACHE_TTL_HOURS)
+            await async_ensure_fund_fresh(
+                conn, code, ttl_hours=DATA_CACHE_TTL_HOURS, required_date=today_iso
+            )
             meta = await asyncio.to_thread(load_fund_meta_row, conn, code)
             nav_df = await asyncio.to_thread(load_fund_nav, conn, code)
             fund_cache[code] = (meta, nav_df, None)
@@ -150,36 +180,43 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     for sub in subscribers:
         uid = int(sub["user_id"])
-        mode = str(sub["briefing_mode"])
         rules = user_rules.get(uid)
         if not rules:
             continue
 
+        # Re-check whitelist & briefing subscription right before evaluating/sending
+        if not is_whitelisted(uid, conn=conn):
+            continue
+        mode = get_briefing_mode(uid, conn=conn)
+        if mode not in ("on", "smart"):
+            continue
+
         evaluated_items: list[tuple[dict[str, Any], BondSnapshot, Optional[str]]] = []
         failed_items: list[tuple[dict[str, Any], str]] = []
-        smart_triggered = False
 
         for rule in rules:
-            code = str(rule["fund_code"])
+            fresh_rule = get_rule(rule["id"], conn=conn)
+            if fresh_rule is None or not fresh_rule["is_active"]:
+                continue
+
+            code = str(fresh_rule["fund_code"])
             meta, nav_df, err = fund_cache.get(code, (None, None, "未知错误"))
             if err is not None or nav_df is None or nav_df.empty:
-                failed_items.append((rule, err or "净值数据为空"))
-                if mode == "smart":
-                    smart_triggered = True
+                failed_items.append((fresh_rule, err or "净值数据为空"))
                 continue
 
             try:
                 preset = get_bond_preset(code)
-                fund_name = (meta or {}).get("name") or rule.get("fund_name") or code
+                fund_name = (meta or {}).get("name") or fresh_rule.get("fund_name") or code
                 stock_pct = (meta or {}).get("stock_pct")
-                bucket = rule.get("bucket") or (
+                bucket = fresh_rule.get("bucket") or (
                     preset.bucket
                     if preset
                     else infer_bucket(
                         fund_name, (meta or {}).get("fund_type"), (meta or {}).get("benchmark_text")
                     )
                 )
-                prev_snap = get_latest_snapshot(rule["id"], conn=conn)
+                prev_snap = get_latest_snapshot(fresh_rule["id"], conn=conn)
                 snap = evaluate_latest_snapshot(
                     fund_code=code,
                     fund_name=fund_name,
@@ -187,55 +224,90 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     nav_df=nav_df,
                     macro_df=macro_df,
                     stock_pct=float(stock_pct) if stock_pct is not None else None,
+                    preset_is_pure=(preset.is_pure_bond if preset is not None else None),
+                    expected_date=today_iso,
                     prev_snapshot=prev_snap,
                 )
-                trigger_note = evaluate_smart_trigger(rule, snap)
-                if trigger_note is not None:
-                    smart_triggered = True
+                trigger_note = evaluate_smart_trigger(fresh_rule, snap)
 
                 update_rule_observation(
-                    rule["id"],
+                    fresh_rule["id"],
                     snap.score,
                     snap.effective_level,
                     snap.risk_flag,
                     snap.nav_date,
                     snap.fund_name,
+                    is_pure_bond=(snap.qualification == QUAL_PURE_BOND),
                     conn=conn,
                 )
                 save_snapshot(
-                    rule["id"],
+                    fresh_rule["id"],
                     uid,
                     snap,
                     is_alert=(mode == "smart" and trigger_note is not None),
                     conn=conn,
                 )
-                evaluated_items.append((rule, snap, trigger_note))
+                evaluated_items.append((fresh_rule, snap, trigger_note))
             except Exception as exc:
-                failed_items.append((rule, str(exc)))
-                if mode == "smart":
-                    smart_triggered = True
+                failed_items.append((fresh_rule, str(exc)))
 
-        should_send = (mode == "on") or (mode == "smart" and smart_triggered)
+        # Re-check user & rule state immediately prior to delivery
+        if not is_whitelisted(uid, conn=conn):
+            continue
+        live_mode = get_briefing_mode(uid, conn=conn)
+        if live_mode not in ("on", "smart"):
+            continue
+
+        live_evaluated: list[tuple[dict[str, Any], BondSnapshot, Optional[str]]] = []
+        for r, s, note in evaluated_items:
+            cur_r = get_rule(r["id"], conn=conn)
+            if cur_r is not None and cur_r["is_active"]:
+                live_evaluated.append((cur_r, s, note))
+
+        live_failed: list[tuple[dict[str, Any], str]] = []
+        for r, err in failed_items:
+            cur_r = get_rule(r["id"], conn=conn)
+            if cur_r is not None and cur_r["is_active"]:
+                live_failed.append((cur_r, err))
+
+        if not live_evaluated and not live_failed:
+            continue
+
+        smart_triggered = any(note is not None for _, _, note in live_evaluated) or bool(live_failed)
+        should_send = (live_mode == "on") or (live_mode == "smart" and smart_triggered)
+
         if should_send:
             tag = (
                 "🔔 <b>智能巡检触发通知</b>"
-                if mode == "smart"
+                if live_mode == "smart"
                 else "📊 <b>每日债基机会与风控简报</b>"
             )
-            msg_text = format_daily_briefing(overview, evaluated_items, failed_items, header_tag=tag)
+            chunks = format_daily_briefing_chunks(
+                overview, live_evaluated, live_failed, header_tag=tag
+            )
             try:
-                await context.bot.send_message(
-                    chat_id=uid, text=msg_text, parse_mode=ParseMode.HTML
-                )
-                for rule, snap, _ in evaluated_items:
-                    update_rule_baseline(
-                        rule["id"], snap.score, snap.effective_level, snap.risk_flag, conn=conn
+                for chunk in chunks:
+                    await context.bot.send_message(
+                        chat_id=uid, text=chunk, parse_mode=ParseMode.HTML
                     )
             except Exception as exc:
                 logger.warning("发送简报给用户 %s 失败（保留旧告警基线）: %s", uid, exc)
+                continue
+
+            for rule, snap, _ in live_evaluated:
+                if snap.is_stale:
+                    continue
+                cur_r = get_rule(rule["id"], conn=conn)
+                if cur_r is not None and cur_r["is_active"]:
+                    update_rule_baseline(
+                        rule["id"], snap.score, snap.effective_level, snap.risk_flag, conn=conn
+                    )
         else:
-            # Quiet smart check: keep baseline synchronized with current scheduled check
-            for rule, snap, _ in evaluated_items:
-                update_rule_baseline(
-                    rule["id"], snap.score, snap.effective_level, snap.risk_flag, conn=conn
-                )
+            for rule, snap, _ in live_evaluated:
+                if snap.is_stale:
+                    continue
+                cur_r = get_rule(rule["id"], conn=conn)
+                if cur_r is not None and cur_r["is_active"]:
+                    update_rule_baseline(
+                        rule["id"], snap.score, snap.effective_level, snap.risk_flag, conn=conn
+                    )

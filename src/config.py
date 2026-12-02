@@ -19,6 +19,34 @@ for _noisy in ("httpx", "telegram.ext", "apscheduler"):
 logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+
+def _load_dotenv(dotenv_path: Path) -> None:
+    """Populate unset environment variables from a local .env file without overriding process env."""
+    try:
+        if not dotenv_path.is_file():
+            return
+        for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if not key:
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            os.environ.setdefault(key, val)
+    except OSError as exc:
+        logger.warning("读取 .env 文件失败 (%s): %s", dotenv_path, exc)
+
+
+_load_dotenv(PROJECT_ROOT / ".env")
+
 _CONFIG_PARSE_ERRORS: list[str] = []
 _ASCII_INT_RE = re.compile(r"^[+-]?[0-9]+$")
 

@@ -10,9 +10,18 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .config import OPPORTUNITY_LEVEL_ACTIONS, OPPORTUNITY_LEVEL_LABELS
 from .presets import get_bucket_meta
-from .scoring import BondSnapshot, MacroOverview, level_emoji
+from .scoring import (
+    QUAL_EQUITY_HYBRID,
+    QUAL_PURE_BOND,
+    QUAL_UNVERIFIED,
+    BondSnapshot,
+    MacroOverview,
+    is_opportunity_eligible,
+    level_emoji,
+)
 
 PAGE_SIZE = 4
+MAX_TELEGRAM_CHARS = 3800
 
 
 def _esc(val: Any) -> str:
@@ -81,6 +90,8 @@ def format_check_summary(
         f"配置建议: {_esc(action)}",
     ]
 
+    if snap.is_stale:
+        lines.append(f"⏳ <b>数据待更新</b>: {_esc('；'.join(snap.stale_reasons))}")
     if snap.knife_capped:
         lines.append(
             f"🛡 <b>防接飞刀保护</b>: 原始等级 {snap.raw_level} 已封顶为 MODERATE"
@@ -202,7 +213,7 @@ def format_rule_list_page(
         lvl = r["last_level"] or "-"
         lvl_emoji = level_emoji(lvl) if lvl != "-" else "▫️"
         risk_tag = " 🚨预警" if r.get("last_risk_flag") else ""
-        pure_tag = "" if r.get("is_pure_bond", 1) else " [含权]"
+        pure_tag = "" if r.get("is_pure_bond", 1) else " [含权/待确认]"
         dt_str = r.get("last_nav_date") or "-"
 
         lines.append(
@@ -234,13 +245,60 @@ def format_rule_list_page(
     return "\n".join(lines), InlineKeyboardMarkup(keyboard)
 
 
-def format_daily_briefing(
+def split_html_messages(
+    lines: list[str],
+    max_chars: int = MAX_TELEGRAM_CHARS,
+    continuation_header: str = "",
+) -> list[str]:
+    """Split a list of HTML lines into message chunks each <= max_chars at line boundaries."""
+    if not lines:
+        return []
+    chunks: list[str] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+
+    for line in lines:
+        # Ensure an abnormally long single line still respects max_chars
+        sub_lines = (
+            [line[i : i + max_chars] for i in range(0, len(line), max_chars)]
+            if len(line) > max_chars
+            else [line]
+        )
+        for seg in sub_lines:
+            add_len = len(seg) + (1 if cur_lines else 0)
+            if cur_lines and cur_len + add_len > max_chars:
+                chunks.append("\n".join(cur_lines))
+                if continuation_header:
+                    cur_lines = [continuation_header, seg]
+                    cur_len = len(continuation_header) + 1 + len(seg)
+                else:
+                    cur_lines = [seg]
+                    cur_len = len(seg)
+            else:
+                cur_lines.append(seg)
+                cur_len += add_len
+
+    if cur_lines:
+        chunks.append("\n".join(cur_lines))
+    return chunks
+
+
+def _qual_badge(qualification: str) -> str:
+    if qualification == QUAL_EQUITY_HYBRID:
+        return " [含权]"
+    if qualification == QUAL_UNVERIFIED:
+        return " [仓位待确认]"
+    return ""
+
+
+def format_daily_briefing_chunks(
     overview: Optional[MacroOverview],
     evaluated_items: list[tuple[dict[str, Any], BondSnapshot, Optional[str]]],
     failed_items: list[tuple[dict[str, Any], str]],
     header_tag: str = "📊 <b>每日债基机会与风控简报</b>",
-) -> str:
-    """Format priority-sorted daily briefing with macro header, action highlights, and risk badges."""
+    max_chars: int = MAX_TELEGRAM_CHARS,
+) -> list[str]:
+    """Format priority-sorted daily briefing split safely within Telegram message length limits."""
     lines = [header_tag]
 
     if overview is not None:
@@ -257,19 +315,30 @@ def format_daily_briefing(
             f"(3Y分位 {_fmt_pct01(overview.credit_3y_pct3y)})"
         )
 
-    # Sort purely by score descending, pure-bond first on ties
     sorted_items = sorted(
         evaluated_items,
-        key=lambda item: (bool(item[0].get("is_pure_bond", 1)), item[1].score),
+        key=lambda item: (
+            not item[1].is_stale,
+            item[1].qualification == QUAL_PURE_BOND,
+            item[1].score,
+        ),
         reverse=True,
     )
 
     opportunities = [
         (r, s, note)
         for r, s, note in sorted_items
-        if s.score >= float(r["min_score"]) and bool(r.get("is_pure_bond", 1))
+        if is_opportunity_eligible(
+            s.score,
+            s.effective_level,
+            float(r["min_score"]),
+            qualification=s.qualification,
+            is_stale=s.is_stale,
+        )
     ]
-    risks = [(r, s, note) for r, s, note in sorted_items if s.risk_flag]
+    stale_items = [(r, s, note) for r, s, note in sorted_items if s.is_stale]
+    fresh_risks = [(r, s, note) for r, s, note in sorted_items if s.risk_flag and not s.is_stale]
+    non_pure_items = [(r, s) for r, s, _ in sorted_items if s.qualification != QUAL_PURE_BOND]
 
     if opportunities:
         lines.append("\n🎯 <b>今日达标配置窗口</b>:")
@@ -280,12 +349,29 @@ def format_daily_briefing(
                 f"{level_emoji(s.effective_level)}{s.effective_level}{tag}"
             )
 
-    if risks:
-        lines.append("\n🚨 <b>战术风险预警（规避追高/留意回撤）</b>:")
-        for r, s, _ in risks:
+    if stale_items:
+        lines.append("\n⏳ <b>今日数据待更新（展示最新可用日期，暂不触发告警/不推进基线）</b>:")
+        for r, s, _ in stale_items:
             lines.append(
-                f"• #{r['id']} {_esc(s.fund_name)}: {_esc('、'.join(s.risk_reasons))} "
+                f"• #{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>): "
+                f"{_esc('；'.join(s.stale_reasons))}"
+            )
+
+    if fresh_risks:
+        lines.append("\n🚨 <b>战术风险预警（规避追高/留意回撤）</b>:")
+        for r, s, _ in fresh_risks:
+            lines.append(
+                f"• #{r['id']} {_esc(s.fund_name)}{_qual_badge(s.qualification)}: "
+                f"{_esc('、'.join(s.risk_reasons))} "
                 f"(Carry {_fmt_num(s.carry_bps, '+.0f', 'bps')}, 偏离MA60 {_fmt_num(s.yield_vs_ma60_bps, '+.1f', 'bps')})"
+            )
+
+    if non_pure_items:
+        lines.append("\n⚠️ <b>纯债资格提示（已自动排除出纯债入场提醒）</b>:")
+        for r, s in non_pure_items:
+            lines.append(
+                f"• #{r['id']} {_esc(s.fund_name)}{_qual_badge(s.qualification)}: "
+                f"{_esc(s.equity_warning or '')}"
             )
 
     if sorted_items:
@@ -293,12 +379,14 @@ def format_daily_briefing(
         for r, s, note in sorted_items:
             risk_badge = " 🚨" if s.risk_flag else ""
             cap_badge = " 🛡锁" if s.knife_capped else ""
-            pure_badge = "" if r.get("is_pure_bond", 1) else " [含权]"
+            stale_badge = f" [待更新:{s.nav_date}]" if s.is_stale else ""
+            qual_badge = _qual_badge(s.qualification)
             delta_txt = _fmt_delta(s.score_delta)
             note_txt = f" ({_esc(note)})" if note else ""
             lines.append(
-                f"• <b>{s.score:.1f}</b>{delta_txt} {level_emoji(s.effective_level)}{s.effective_level}{cap_badge}{risk_badge} "
-                f"| #{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>){pure_badge}"
+                f"• <b>{s.score:.1f}</b>{delta_txt} {level_emoji(s.effective_level)}{s.effective_level}"
+                f"{cap_badge}{risk_badge}{stale_badge} "
+                f"| #{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>){qual_badge}"
                 f" | Carry {_fmt_num(s.carry_bps, '+.0f', 'bps')}{note_txt}"
             )
 
@@ -310,4 +398,16 @@ def format_daily_briefing(
                 f"{_esc(err)} — 可发送 <code>/bondcheck {r['id']}</code> 重试"
             )
 
-    return "\n".join(lines)
+    return split_html_messages(lines, max_chars=max_chars, continuation_header=f"{header_tag}（续）")
+
+
+def format_daily_briefing(
+    overview: Optional[MacroOverview],
+    evaluated_items: list[tuple[dict[str, Any], BondSnapshot, Optional[str]]],
+    failed_items: list[tuple[dict[str, Any], str]],
+    header_tag: str = "📊 <b>每日债基机会与风控简报</b>",
+) -> str:
+    """Format daily briefing as a single joined string (for callers expecting str)."""
+    return "\n\n".join(
+        format_daily_briefing_chunks(overview, evaluated_items, failed_items, header_tag=header_tag)
+    )

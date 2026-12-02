@@ -6,10 +6,10 @@ import logging
 from datetime import time
 from zoneinfo import ZoneInfo
 
-from telegram import BotCommand
+from telegram import BotCommand, BotCommandScopeAllPrivateChats, MenuButtonCommands
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, filters
 
-from .config import BRIEFING_TIMES_STR, TELEGRAM_TOKEN, log_config, validate_config
+from .config import ADMIN_USER_ID, BRIEFING_TIMES_STR, TELEGRAM_TOKEN, log_config, validate_config
 from .database import db_close, db_init
 from .handlers import (
     add_bond_command,
@@ -30,28 +30,43 @@ from .handlers import (
     toggle_rule_command,
 )
 from .jobs import daily_briefing_job
+from .market import async_check_calendar_coverage
 
 logger = logging.getLogger(__name__)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 async def post_init(application: Application) -> None:
-    await application.bot.set_my_commands(
-        [
-            BotCommand("start", "开始使用债基机会 Bot"),
-            BotCommand("help", "查看命令帮助"),
-            BotCommand("macro", "中债曲线与信用利差全景"),
-            BotCommand("briefing", "开关每日简报 (on/smart/off)"),
-            BotCommand("addbond", "添加债券基金监控"),
-            BotCommand("addpresets", "一键导入9只纯债预设"),
-            BotCommand("bondlist", "查看监控规则卡片"),
-            BotCommand("bondcheck", "查询评分摘要"),
-            BotCommand("bondon", "恢复监控: ID"),
-            BotCommand("bondoff", "暂停监控: ID"),
-            BotCommand("delbond", "删除监控: ID"),
-            BotCommand("bondthreshold", "修改告警阈值: ID 分数"),
-        ]
-    )
+    commands = [
+        BotCommand("start", "开始使用债基机会 Bot"),
+        BotCommand("help", "查看命令帮助"),
+        BotCommand("macro", "中债曲线与信用利差全景"),
+        BotCommand("briefing", "开关每日简报 (on/smart/off)"),
+        BotCommand("addbond", "添加债券基金监控"),
+        BotCommand("addpresets", "一键导入9只纯债预设"),
+        BotCommand("bondlist", "查看监控规则卡片"),
+        BotCommand("bondcheck", "查询评分摘要"),
+        BotCommand("bondon", "恢复监控: ID"),
+        BotCommand("bondoff", "暂停监控: ID"),
+        BotCommand("delbond", "删除监控: ID"),
+        BotCommand("bondthreshold", "修改告警阈值: ID 分数"),
+    ]
+    await application.bot.set_my_commands(commands)
+    await application.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
+    try:
+        await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception as exc:
+        logger.warning("设置命令菜单按钮失败: %s", exc)
+
+    cal_warning = await async_check_calendar_coverage(warn_days=30)
+    if cal_warning:
+        logger.warning("%s", cal_warning)
+        if ADMIN_USER_ID is not None:
+            try:
+                await application.bot.send_message(chat_id=ADMIN_USER_ID, text=cal_warning)
+            except Exception as exc:
+                logger.warning("发送日历覆盖预警给管理员失败: %s", exc)
+
     logger.info("Bond Opportunity Bot 初始化完成。")
 
 

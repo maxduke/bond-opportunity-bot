@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -195,6 +196,30 @@ def db_close() -> None:
 
 def _row_to_dict(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
     return dict(row) if row is not None else None
+
+
+@contextmanager
+def db_lock():
+    """Acquire the global SQLite lock for thread-safe connection access."""
+    with _DB_LOCK:
+        yield
+
+
+@contextmanager
+def db_transaction(conn: Optional[sqlite3.Connection] = None):
+    """Execute SQLite writes inside a locked, atomic transaction with rollback on error."""
+    c = conn or get_db()
+    with _DB_LOCK:
+        if c.in_transaction:
+            c.rollback()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            yield c
+            c.commit()
+        except Exception:
+            if c.in_transaction:
+                c.rollback()
+            raise
 
 
 # --- fetch_meta helpers ---
@@ -453,15 +478,18 @@ def update_rule_observation(
     risk_flag: bool,
     nav_date: str,
     fund_name: Optional[str] = None,
+    is_pure_bond: Optional[bool] = None,
     conn: Optional[sqlite3.Connection] = None,
 ) -> None:
     """Update display observation ONLY without advancing alert baseline."""
     c = conn or get_db()
+    pure_val = None if is_pure_bond is None else (1 if is_pure_bond else 0)
     with _DB_LOCK:
         c.execute(
             """
             UPDATE bond_rules SET
                 fund_name = COALESCE(?, fund_name),
+                is_pure_bond = COALESCE(?, is_pure_bond),
                 last_score = ?,
                 last_level = ?,
                 last_risk_flag = ?,
@@ -471,6 +499,7 @@ def update_rule_observation(
             """,
             (
                 fund_name,
+                pure_val,
                 float(score),
                 str(level),
                 1 if risk_flag else 0,
