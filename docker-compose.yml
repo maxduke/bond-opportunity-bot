@@ -1,0 +1,20 @@
+services:
+  bond-opportunity-bot:
+    # 方案1: 从 Dockerfile 本地构建 (用于开发)
+    build: .
+
+    # 方案2: 从 GHCR 拉取预构建的多架构镜像 (linux/amd64, linux/arm64)
+    # 使用时请取消下方注释，并注释掉上面的 "build: ."
+    # image: ghcr.io/maxduke/bond-opportunity-bot:latest
+
+    container_name: bond_opportunity_bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

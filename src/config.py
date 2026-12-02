@@ -1,0 +1,117 @@
+"""Environment-driven configuration for Bond Opportunity Bot."""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import re
+import sys
+from pathlib import Path
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+for _noisy in ("httpx", "telegram.ext", "apscheduler"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+logger = logging.getLogger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+_CONFIG_PARSE_ERRORS: list[str] = []
+_ASCII_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _parse_int(name: str, default: int | None) -> int | None:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    value = raw.strip()
+    if not value:
+        return default
+    if not _ASCII_INT_RE.fullmatch(value):
+        _CONFIG_PARSE_ERRORS.append(f"{name} 必须是 ASCII 整数，当前值: {raw!r}")
+        return default
+    return int(value)
+
+
+def _parse_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    value = raw.strip()
+    if not value:
+        return default
+    if not value.isascii():
+        _CONFIG_PARSE_ERRORS.append(f"{name} 必须是 ASCII 数字，当前值: {raw!r}")
+        return default
+    try:
+        num = float(value)
+    except ValueError:
+        _CONFIG_PARSE_ERRORS.append(f"{name} 必须是数字，当前值: {raw!r}")
+        return default
+    if not math.isfinite(num):
+        _CONFIG_PARSE_ERRORS.append(f"{name} 必须是有限数字，当前值: {raw!r}")
+        return default
+    return num
+
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+ADMIN_USER_ID = _parse_int("ADMIN_USER_ID", None)
+DB_FILE = os.getenv("DB_FILE", str(PROJECT_ROOT / "data" / "bond_bot.db")).strip()
+
+BRIEFING_TIMES_STR = os.getenv("DAILY_BRIEFING_TIMES", "21:30").strip()
+BOND_ALERT_THRESHOLD = _parse_float("BOND_ALERT_THRESHOLD", 60.0)
+DATA_CACHE_TTL_HOURS = _parse_float("DATA_CACHE_TTL_HOURS", 6.0)
+MACRO_BACKFILL_YEARS = _parse_int("MACRO_BACKFILL_YEARS", 4) or 4
+FETCH_RETRY_ATTEMPTS = _parse_int("FETCH_RETRY_ATTEMPTS", 3) or 3
+FETCH_RETRY_DELAY_SECONDS = _parse_float("FETCH_RETRY_DELAY_SECONDS", 3.0)
+AKSHARE_CALL_TIMEOUT_SECONDS = _parse_float("AKSHARE_CALL_TIMEOUT_SECONDS", 25.0)
+
+OPPORTUNITY_LEVEL_LABELS = {
+    "NEUTRAL": "中性",
+    "WATCH": "关注",
+    "MODERATE": "适中配置",
+    "STRONG": "强配置窗口",
+    "RARE": "罕见击球区",
+}
+
+OPPORTUNITY_LEVEL_ACTIONS = {
+    "NEUTRAL": "赔率一般，存量持有，新资金不急追高",
+    "WATCH": "进入合理区间，留意回调配置机会",
+    "MODERATE": "利率/利差安全垫较好，适合分批配置闲钱",
+    "STRONG": "高胜率赔率区，适合重点加配",
+    "RARE": "历史级高赔率窗口，中长期性价比极佳",
+}
+
+
+def validate_config() -> None:
+    """Validate mandatory runtime environment configuration."""
+    errors = list(_CONFIG_PARSE_ERRORS)
+    if not TELEGRAM_TOKEN:
+        errors.append("缺少必需的环境变量 TELEGRAM_TOKEN")
+    if ADMIN_USER_ID is None:
+        errors.append("缺少必需的环境变量 ADMIN_USER_ID")
+    if DATA_CACHE_TTL_HOURS < 0:
+        errors.append("DATA_CACHE_TTL_HOURS 不能为负数")
+    if not (0.0 <= BOND_ALERT_THRESHOLD <= 100.0):
+        errors.append("BOND_ALERT_THRESHOLD 必须在 0–100 之间")
+    if MACRO_BACKFILL_YEARS < 1:
+        errors.append("MACRO_BACKFILL_YEARS 必须 >= 1")
+    if errors:
+        for err in errors:
+            logger.critical("配置错误: %s", err)
+        sys.exit(1)
+
+
+def log_config() -> None:
+    """Log sanitized startup configuration."""
+    logger.info("DB_FILE=%s", DB_FILE)
+    logger.info(
+        "DAILY_BRIEFING_TIMES=%r, BOND_ALERT_THRESHOLD=%.1f, DATA_CACHE_TTL_HOURS=%.1f, MACRO_BACKFILL_YEARS=%d",
+        BRIEFING_TIMES_STR,
+        BOND_ALERT_THRESHOLD,
+        DATA_CACHE_TTL_HOURS,
+        MACRO_BACKFILL_YEARS,
+    )

@@ -1,0 +1,7 @@
+python-telegram-bot[job-queue]==22.8
+akshare==1.18.94
+requests>=2.32.0
+pandas>=2.2.0
+numpy>=1.26.0
+lxml>=5.0.0
+pandas-market-calendars>=4.4.0

@@ -1,0 +1,152 @@
+"""Deterministic unit tests for the frozen V2 bond scoring engine."""
+
+from __future__ import annotations
+
+import json
+import numpy as np
+import pandas as pd
+
+from src.scoring import (
+    compute_scored_panel,
+    evaluate_latest_snapshot,
+    extract_macro_overview,
+    lin_score,
+    prepare_macro_features,
+    rolling_percentile,
+)
+
+
+def _make_synthetic_macro(n_days: int = 820) -> pd.DataFrame:
+    dates = pd.bdate_range("2023-01-02", periods=n_days)
+    # Mild oscillation around 2.0%..2.6%
+    t = np.linspace(0, 6 * np.pi, n_days)
+    y5 = 2.20 + 0.30 * np.sin(t)
+    y3 = y5 - 0.15
+    y1 = y5 - 0.35
+    y10 = y5 + 0.25
+    y30 = y10 + 0.35
+    mtn_y3 = y3 + 0.45
+    mtn_y5 = y5 + 0.50
+    fdr007 = np.full(n_days, 1.70)
+    return pd.DataFrame(
+        {
+            "date": dates,
+            "tsy_y1": y1,
+            "tsy_y3": y3,
+            "tsy_y5": y5,
+            "tsy_y10": y10,
+            "tsy_y30": y30,
+            "mtn_y3": mtn_y3,
+            "mtn_y5": mtn_y5,
+            "fdr007": fdr007,
+            "fr007": fdr007 + 0.05,
+        }
+    )
+
+
+def _make_nav(dates: pd.DatetimeIndex, daily_ret: float = 0.00015) -> pd.DataFrame:
+    nav = np.cumprod(np.full(len(dates), 1.0 + daily_ret))
+    return pd.DataFrame(
+        {
+            "date": dates,
+            "unit_nav": nav,
+            "acc_nav": nav,
+            "equity_return_pct": np.full(len(dates), daily_ret * 100.0),
+            "reinvested_nav": nav,
+            "unit_money": [""] * len(dates),
+        }
+    )
+
+
+def test_lin_score_clamping():
+    s = pd.Series([-100.0, -15.0, 30.0, 75.0, 200.0])
+    out = lin_score(s, -15.0, 75.0, 20.0)
+    assert out.tolist() == [0.0, 0.0, 10.0, 20.0, 20.0]
+
+
+def test_rolling_percentile_is_strictly_causal():
+    s1 = pd.Series([1.0, 2.0, 3.0, 4.0, 5.0, 2.5, 1.5])
+    s2 = pd.Series([1.0, 2.0, 3.0, 4.0, 5.0, 2.5, 999.0])
+    p1 = rolling_percentile(s1, window=10, min_periods=3)
+    p2 = rolling_percentile(s2, window=10, min_periods=3)
+    assert p1.iloc[:6].equals(p2.iloc[:6])
+
+
+def test_strong_opportunity_and_anti_knife_cap():
+    wide = _make_synthetic_macro(820)
+    # Set final 30 days to high yield, wide credit spread, positive carry
+    wide.loc[wide.index[-30:], "tsy_y5"] = 2.85
+    wide.loc[wide.index[-30:], "tsy_y3"] = 2.60
+    wide.loc[wide.index[-30:], "mtn_y3"] = 3.30  # 70 bps credit spread
+    wide.loc[wide.index[-30:], "fdr007"] = 1.60  # +125 bps carry
+    # Case A: stable recent 20d yields (no yield surge) -> uncapped STRONG/RARE
+    macro_a = prepare_macro_features(wide)
+    nav_df = _make_nav(wide["date"])
+    snap_a = evaluate_latest_snapshot("015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_a)
+    assert snap_a.score >= 75.0
+    assert snap_a.knife_capped is False
+    assert snap_a.effective_level in ("STRONG", "RARE")
+
+    # Case B: sudden +40bps jump in last 10 days + falling 5d NAV -> anti-knife cap triggers
+    wide_b = wide.copy()
+    wide_b.loc[wide_b.index[-30:-10], "tsy_y5"] = 2.40
+    wide_b.loc[wide_b.index[-10:], "tsy_y5"] = 2.85
+    macro_b = prepare_macro_features(wide_b)
+    nav_b = nav_df.copy()
+    nav_b.loc[nav_b.index[-5:], "reinvested_nav"] *= np.array([0.999, 0.998, 0.997, 0.996, 0.995])
+    snap_b = evaluate_latest_snapshot("015736", "长盛盛裕纯债D", "mid_long_credit", nav_b, macro_b)
+    assert snap_b.raw_level in ("STRONG", "RARE")
+    assert snap_b.knife_capped is True
+    assert snap_b.effective_level == "MODERATE"
+
+
+def test_tactical_risk_warning_triggers():
+    wide = _make_synthetic_macro(820)
+    # Force overheat + negative carry + tight credit spread on last day
+    wide.loc[wide.index[-60:-10], "tsy_y5"] = 2.20
+    wide.loc[wide.index[-10:], "tsy_y5"] = 1.75  # far below MA60 & 3Y pct ~ 0%
+    wide.loc[wide.index[-10:], "fdr007"] = 1.90  # negative carry (-15 bps)
+    wide.loc[wide.index[-10:], "tsy_y3"] = 1.60
+    wide.loc[wide.index[-10:], "mtn_y3"] = 1.80  # 20 bps tight credit spread
+    macro_df = prepare_macro_features(wide)
+
+    nav_df = _make_nav(wide["date"], daily_ret=0.0001)
+    # Steady rally pushes RSI14 above 70
+    for idx in range(len(nav_df) - 20, len(nav_df)):
+        nav_df.loc[idx, "reinvested_nav"] = nav_df.loc[idx - 1, "reinvested_nav"] * 1.001
+
+    snap = evaluate_latest_snapshot(
+        "110008",
+        "易方达稳健收益债券B",
+        "mid_long_credit",
+        nav_df,
+        macro_df,
+        stock_pct=17.1,
+    )
+    assert snap.risk_flag is True
+    assert "利率急下过热" in snap.risk_reasons
+    assert "低估负Carry追高" in snap.risk_reasons
+    assert "信用利差极度压缩" in snap.risk_reasons
+    assert snap.equity_warning is not None
+    assert "17.1%" in snap.equity_warning
+
+
+def test_delta_attribution_and_macro_overview():
+    wide = _make_synthetic_macro(820)
+    macro_df = prepare_macro_features(wide)
+    nav_df = _make_nav(wide["date"])
+
+    snap1 = evaluate_latest_snapshot("007097", "汇添富1-3年国开债A", "rate_1_3y", nav_df, macro_df)
+    prev_row = {"score": snap1.score - 2.5, "breakdown_json": json.dumps(snap1.to_breakdown_dict())}
+    snap2 = evaluate_latest_snapshot(
+        "007097", "汇添富1-3年国开债A", "rate_1_3y", nav_df, macro_df, prev_snapshot=prev_row
+    )
+    assert snap2.score_delta == 2.5
+    assert snap2.factor_deltas is not None
+    assert snap2.factor_deltas["yield_3y_score"] == 0.0
+
+    overview = extract_macro_overview(macro_df)
+    assert overview is not None
+    assert overview.tsy_y10 is not None
+    assert overview.credit_3y_bps is not None
+    assert overview.fdr007_ma20 is not None
