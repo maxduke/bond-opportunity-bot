@@ -92,6 +92,7 @@ DB_FILE = os.getenv("DB_FILE", str(PROJECT_ROOT / "data" / "bond_bot.db")).strip
 BRIEFING_TIMES_STR = os.getenv("DAILY_BRIEFING_TIMES", "21:30").strip()
 BOND_ALERT_THRESHOLD = _parse_float("BOND_ALERT_THRESHOLD", 60.0)
 DATA_CACHE_TTL_HOURS = _parse_float("DATA_CACHE_TTL_HOURS", 6.0)
+REPO_CACHE_MAX_AGE_DAYS = 7
 MACRO_BACKFILL_YEARS = _parse_int("MACRO_BACKFILL_YEARS", 4) or 4
 FETCH_RETRY_ATTEMPTS = _parse_int("FETCH_RETRY_ATTEMPTS", 3) or 3
 FETCH_RETRY_DELAY_SECONDS = _parse_float("FETCH_RETRY_DELAY_SECONDS", 3.0)
@@ -112,7 +113,7 @@ OPPORTUNITY_LEVEL_ACTIONS = {
     "WATCH": "进入合理区间，留意回调配置机会",
     "MODERATE": "利率/利差安全垫较好，适合分批配置闲钱",
     "STRONG": "高胜率赔率区，适合重点加配",
-    "RARE": "历史级高赔率窗口，中长期性价比极佳",
+    "RARE": "评分处于历史高位，短期回撤仍可能较大，继续观察利率与净值变化",
 }
 
 

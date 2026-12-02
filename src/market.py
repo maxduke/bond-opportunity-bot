@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -17,6 +17,7 @@ from .config import AKSHARE_CALL_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+CHINABOND_PUBLICATION_TIME = time(17, 30)
 
 CHINA_CALENDAR = mcal.get_calendar("XSHG")
 _LOCAL_HOLIDAYS = CHINA_CALENDAR.adhoc_holidays
@@ -97,6 +98,19 @@ async def async_is_trading_day(check_date: Optional[date | datetime] = None) -> 
         logger.warning("异步获取交易日历超时或失败: %s", exc)
         return None
     return _classify_with_remote(target, days)
+
+
+async def expected_scoring_date(now: Optional[datetime] = None) -> str:
+    """Latest session for which the ChinaBond daily close is due."""
+    now = now or datetime.now(SHANGHAI_TZ)
+    if now.tzinfo is not None:
+        now = now.astimezone(SHANGHAI_TZ)
+    target = now.date()
+    if now.time() < CHINABOND_PUBLICATION_TIME:
+        target -= timedelta(days=1)
+    while await async_is_trading_day(target) is False:
+        target -= timedelta(days=1)
+    return target.isoformat()
 
 
 async def async_check_calendar_coverage(

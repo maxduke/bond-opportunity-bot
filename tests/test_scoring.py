@@ -165,6 +165,9 @@ def test_unified_eligibility_and_three_state_qualification():
     assert q_unv == QUAL_UNVERIFIED and "待确认" in w_unv
     q_pre, _ = classify_fund_qualification(None, False)
     assert q_pre == QUAL_EQUITY_HYBRID
+    assert classify_fund_qualification(0.0, fund_type="FOF-均衡型")[0] == QUAL_EQUITY_HYBRID
+    assert classify_fund_qualification(0.0)[0] == QUAL_UNVERIFIED
+    assert classify_fund_qualification(0.0, True, fund_type="债券型-混合一级")[0] == QUAL_PURE_BOND
 
     # Score 100 capped to MODERATE must NOT pass min_score=75 (requires STRONG)
     assert is_opportunity_eligible(100.0, "MODERATE", 75.0, QUAL_PURE_BOND, is_stale=False) is False
@@ -184,7 +187,7 @@ def test_evaluate_latest_snapshot_marks_stale_expected_date():
 
     fresh_snap = evaluate_latest_snapshot(
         "015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_df,
-        stock_pct=0.0, expected_date=last_dt,
+        stock_pct=0.0, expected_date=last_dt, fund_type="债券型-长债",
     )
     assert fresh_snap.is_stale is False
     assert fresh_snap.qualification == QUAL_PURE_BOND
@@ -195,4 +198,39 @@ def test_evaluate_latest_snapshot_marks_stale_expected_date():
     )
     assert stale_snap.is_stale is True
     assert len(stale_snap.stale_reasons) == 2
+
+
+def test_macro_actual_dates_and_repo_expiry():
+    wide = _make_synthetic_macro()
+    today = wide["date"].iloc[-1]
+    nav = _make_nav(wide["date"])
+    wide.loc[wide.index[-1], ["tsy_y5", "mtn_y3", "fdr007"]] = np.nan
+    incomplete = prepare_macro_features(wide)
+    overview = extract_macro_overview(incomplete)
+    assert overview.tsy_y5 is None and overview.credit_3y_bps is None
+    short_gap = evaluate_latest_snapshot(
+        "015736", "基金", "mid_long_credit", nav, incomplete,
+        expected_date=today.date().isoformat(),
+    )
+    assert short_gap.nav_date == today.date().isoformat()
+    assert short_gap.macro_date == wide["date"].iloc[-2].date().isoformat()
+    assert short_gap.is_stale
+
+    # Recent repo carry is allowed, but an old moving average cannot replace missing fixings.
+    wide.loc[wide.index[-1], ["tsy_y5", "mtn_y3"]] = wide.loc[
+        wide.index[-2], ["tsy_y5", "mtn_y3"]
+    ].to_numpy()
+    short_repo = evaluate_latest_snapshot(
+        "015736", "基金", "mid_long_credit", nav, prepare_macro_features(wide),
+        expected_date=today.date().isoformat(),
+    )
+    assert not short_repo.is_stale
+
+    wide.loc[wide.index[-10:], "fdr007"] = np.nan
+    long_gap = evaluate_latest_snapshot(
+        "015736", "基金", "mid_long_credit", nav, prepare_macro_features(wide),
+        expected_date=today.date().isoformat(),
+    )
+    assert long_gap.nav_date < today.date().isoformat()
+    assert any("FDR007" in reason for reason in long_gap.stale_reasons)
 

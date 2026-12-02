@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime
+from threading import Event
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -18,7 +20,7 @@ from src.bond_data import (
     install_default_requests_timeout,
     reconstruct_nav_dataframe,
 )
-from src.database import add_whitelist, db_close, db_init, is_whitelisted
+from src.database import add_whitelist, db_close, db_init, get_fetch_meta, is_whitelisted, set_fetch_meta
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -216,7 +218,46 @@ def test_ensure_macro_fresh_degrades_when_repo_fails_with_recent_cache(tmp_path,
         assert ov.repo_date == prev_dt
         rendered = format_macro_overview(ov)
         assert f"缓存 {prev_dt}" in rendered
+
+        set_fetch_meta("macro_refreshed_at", datetime.now(SHANGHAI_TZ).isoformat(), conn=conn)
+        # Today's curve exists, so only checking its date would take the TTL fast path.
+        monkeypatch.setattr(bond_data.ak, "repo_rate_hist", lambda **_: pd.DataFrame())
+        info = bond_data.ensure_macro_fresh(conn, required_date=last_dt)
+        assert info["repo_max_date"] == prev_dt and info["repo_degraded"]
+        assert not info["refreshed"]
+        assert get_fetch_meta("macro_refreshed_at", conn=conn) is None
     finally:
         db_close()
 
 
+def test_refresh_timeout_keeps_the_worker_serialized():
+    started = Event()
+    release = Event()
+    order = []
+
+    def refresh_first():
+        started.set()
+        release.wait(3)
+        order.append("first")
+        return {}
+
+    def refresh_second():
+        order.append("second")
+        return {}
+
+    async def run():
+        lock = asyncio.Lock()
+        first = asyncio.create_task(bond_data._run_refresh(lock, 0.2, refresh_first))
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            with pytest.raises(TimeoutError):
+                await first
+            assert lock.locked()
+            second = asyncio.create_task(bond_data._run_refresh(lock, 1.0, refresh_second))
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        await second
+        assert order == ["first", "second"]
+
+    asyncio.run(run())

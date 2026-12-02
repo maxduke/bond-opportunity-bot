@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from datetime import datetime
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from requests.exceptions import ConnectionError as RequestConnectionError, HTTPError, Timeout as RequestTimeout
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
@@ -24,7 +26,6 @@ from .database import (
     get_db,
     get_latest_snapshot,
     get_rule,
-    is_whitelisted,
     list_briefing_subscribers,
     list_user_rules,
     save_snapshot,
@@ -81,7 +82,7 @@ def evaluate_smart_trigger(rule: dict[str, Any], snap: BondSnapshot) -> Optional
         b_score = float(base_score)
         b_level = str(base_level or classify_level(b_score))
         base_eligible = is_opportunity_eligible(
-            b_score, b_level, min_score, qualification=QUAL_PURE_BOND, is_stale=False
+            b_score, b_level, min_score, qualification=rule["alert_baseline_qual"]
         )
 
     reasons: list[str] = []
@@ -108,8 +109,42 @@ def evaluate_smart_trigger(rule: dict[str, Any], snap: BondSnapshot) -> Optional
     return "、".join(reasons) if reasons else None
 
 
+def _retryable_fetch_error(error: Exception) -> bool:
+    if isinstance(error, (TimeoutError, RequestTimeout, RequestConnectionError)):
+        return True
+    return (
+        isinstance(error, HTTPError) and error.response is not None
+        and (error.response.status_code == 429 or 500 <= error.response.status_code < 600)
+    )
+
+
+def _schedule_catchup(
+    context: ContextTypes.DEFAULT_TYPE,
+    target_date: str,
+    pending: dict[int, set[int]],
+) -> None:
+    if (
+        not pending or STALE_RETRY_DELAY_SECONDS <= 0 or getattr(context, "job_queue", None) is None
+        or context.bot_data.get("stale_retry_scheduled_date") == target_date
+    ):
+        return
+    context.job_queue.run_once(
+        daily_briefing_job,
+        when=STALE_RETRY_DELAY_SECONDS,
+        name=f"bond_stale_retry_{target_date}",
+        data={"is_catchup": True, "target_date": target_date, "target_rules_by_user": pending},
+    )
+    context.bot_data["stale_retry_scheduled_date"] = target_date
+    logger.info("已为 %s 安排 %ds 后的单次行情补查。", target_date, STALE_RETRY_DELAY_SECONDS)
+
+
 async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Run daily scheduled briefing across whitelisted subscribers with per-fund deduplication."""
+    """Serialize regular runs and catch-up so the latter sees committed delivery dates."""
+    async with context.bot_data.setdefault("briefing_lock", asyncio.Lock()):
+        await _run_briefing(context)
+
+
+async def _run_briefing(context: ContextTypes.DEFAULT_TYPE) -> None:
     job_obj = getattr(context, "job", None)
     job_data = getattr(job_obj, "data", None) or {}
     is_catchup = bool(job_data.get("is_catchup", False))
@@ -140,8 +175,18 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     conn = get_db()
-    subscribers = list_briefing_subscribers(conn=conn)
-    if not subscribers:
+    user_rules: dict[int, list[dict[str, Any]]] = {}
+    for sub in list_briefing_subscribers(conn=conn):
+        uid = int(sub["user_id"])
+        rules = list_user_rules(uid, active_only=True, conn=conn)
+        if is_catchup:
+            allowed_ids = (target_rules_by_user or {}).get(uid, set())
+            rules = [
+                r for r in rules if r["id"] in allowed_ids and r["last_pushed_date"] != today_iso
+            ]
+        if rules:
+            user_rules[uid] = rules
+    if not user_rules:
         return
 
     try:
@@ -153,6 +198,10 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         overview = extract_macro_overview(macro_df)
     except Exception as exc:
         logger.exception("简报同步中债数据失败")
+        if not is_catchup and _retryable_fetch_error(exc):
+            _schedule_catchup(context, today_iso, {
+                uid: {r["id"] for r in rules} for uid, rules in user_rules.items()
+            })
         if ADMIN_USER_ID is not None:
             try:
                 await context.bot.send_message(
@@ -163,23 +212,8 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 pass
         return
 
-    user_rules: dict[int, list[dict[str, Any]]] = {}
-    unique_codes: set[str] = set()
-    for sub in subscribers:
-        uid = int(sub["user_id"])
-        rules = list_user_rules(uid, active_only=True, conn=conn)
-        if is_catchup and target_rules_by_user is not None:
-            allowed_ids = target_rules_by_user.get(uid, set())
-            rules = [r for r in rules if int(r["id"]) in allowed_ids]
-        if rules:
-            user_rules[uid] = rules
-            for r in rules:
-                unique_codes.add(str(r["fund_code"]))
-
-    if not unique_codes:
-        return
-
-    fund_cache: dict[str, tuple[Optional[dict[str, Any]], Any, Optional[str]]] = {}
+    unique_codes = {r["fund_code"] for rules in user_rules.values() for r in rules}
+    fund_cache: dict[str, tuple[Optional[dict[str, Any]], Any, Optional[Exception]]] = {}
     for code in sorted(unique_codes):
         try:
             await async_ensure_fund_fresh(
@@ -189,19 +223,11 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             nav_df = await asyncio.to_thread(load_fund_nav, conn, code)
             fund_cache[code] = (meta, nav_df, None)
         except Exception as exc:
-            fund_cache[code] = (None, None, str(exc))
+            fund_cache[code] = (None, None, exc)
 
     pending_stale_by_user: dict[int, set[int]] = {}
 
-    for sub in subscribers:
-        uid = int(sub["user_id"])
-        rules = user_rules.get(uid)
-        if not rules:
-            continue
-
-        # Re-check whitelist & briefing subscription right before evaluating/sending
-        if not is_whitelisted(uid, conn=conn):
-            continue
+    for uid, rules in user_rules.items():
         mode = get_briefing_mode(uid, conn=conn)
         if mode not in ("on", "smart"):
             continue
@@ -215,9 +241,11 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 continue
 
             code = str(fresh_rule["fund_code"])
-            meta, nav_df, err = fund_cache.get(code, (None, None, "未知错误"))
+            meta, nav_df, err = fund_cache[code]
             if err is not None or nav_df is None or nav_df.empty:
-                failed_items.append((fresh_rule, err or "净值数据为空"))
+                failed_items.append((fresh_rule, (str(err) or type(err).__name__) if err else "净值数据为空"))
+                if not is_catchup and err is not None and _retryable_fetch_error(err):
+                    pending_stale_by_user.setdefault(uid, set()).add(fresh_rule["id"])
                 continue
 
             try:
@@ -242,7 +270,10 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     preset_is_pure=(preset.is_pure_bond if preset is not None else None),
                     expected_date=today_iso,
                     prev_snapshot=prev_snap,
+                    fund_type=(meta or {}).get("fund_type"),
                 )
+                if snap.is_stale and not is_catchup:
+                    pending_stale_by_user.setdefault(uid, set()).add(fresh_rule["id"])
                 trigger_note = evaluate_smart_trigger(fresh_rule, snap)
 
                 update_rule_observation(
@@ -266,105 +297,63 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             except Exception as exc:
                 failed_items.append((fresh_rule, str(exc)))
 
-        # Re-check user & rule state immediately prior to delivery
-        if not is_whitelisted(uid, conn=conn):
-            continue
-        live_mode = get_briefing_mode(uid, conn=conn)
-        if live_mode not in ("on", "smart"):
+        if not evaluated_items and not failed_items:
             continue
 
-        live_evaluated: list[tuple[dict[str, Any], BondSnapshot, Optional[str]]] = []
-        for r, s, note in evaluated_items:
-            cur_r = get_rule(r["id"], conn=conn)
-            if cur_r is not None and cur_r["is_active"]:
-                live_evaluated.append((cur_r, s, note))
-
-        live_failed: list[tuple[dict[str, Any], str]] = []
-        for r, err in failed_items:
-            cur_r = get_rule(r["id"], conn=conn)
-            if cur_r is not None and cur_r["is_active"]:
-                live_failed.append((cur_r, err))
-
-        if not live_evaluated and not live_failed:
-            continue
-
-        if not is_catchup:
-            for r, s, _ in live_evaluated:
-                if s.is_stale:
-                    pending_stale_by_user.setdefault(uid, set()).add(int(r["id"]))
-
-        smart_triggered = any(note is not None for _, _, note in live_evaluated) or bool(live_failed)
+        smart_triggered = any(note is not None for _, _, note in evaluated_items) or bool(failed_items)
         if is_catchup:
-            has_newly_fresh = any(not s.is_stale for _, s, _ in live_evaluated)
-            should_send = (live_mode == "on" and (has_newly_fresh or bool(live_failed))) or (
-                live_mode == "smart" and smart_triggered
+            has_newly_fresh = any(not s.is_stale for _, s, _ in evaluated_items)
+            should_send = (mode == "on" and (has_newly_fresh or bool(failed_items))) or (
+                mode == "smart" and smart_triggered
             )
             tag = (
                 "🔔 <b>智能巡检补查触发通知</b>"
-                if live_mode == "smart"
+                if mode == "smart"
                 else "🔄 <b>晚间延迟数据补发简报</b>"
             )
         else:
-            should_send = (live_mode == "on") or (live_mode == "smart" and smart_triggered)
+            should_send = (mode == "on") or (mode == "smart" and smart_triggered)
             tag = (
                 "🔔 <b>智能巡检触发通知</b>"
-                if live_mode == "smart"
+                if mode == "smart"
                 else "📊 <b>每日债基机会与风控简报</b>"
             )
 
         if should_send:
             chunks = format_daily_briefing_chunks(
-                overview, live_evaluated, live_failed, header_tag=tag
+                overview, evaluated_items, failed_items, header_tag=tag
             )
+            rule_ids = {r["id"] for r, _, _ in evaluated_items} | {r["id"] for r, _ in failed_items}
             try:
                 for chunk in chunks:
+                    if get_briefing_mode(uid, conn=conn) != mode or not all(
+                        (get_rule(rid, conn=conn) or {}).get("is_active") for rid in rule_ids
+                    ):
+                        break
                     await context.bot.send_message(
                         chat_id=uid, text=chunk, parse_mode=ParseMode.HTML
                     )
+                else:
+                    if get_briefing_mode(uid, conn=conn) == mode:
+                        _advance_baselines(conn, evaluated_items, pushed_date=today_iso)
             except Exception as exc:
                 logger.warning("发送简报给用户 %s 失败（保留旧告警基线）: %s", uid, exc)
-                continue
-
-            for rule, snap, _ in live_evaluated:
-                if snap.is_stale:
-                    continue
-                cur_r = get_rule(rule["id"], conn=conn)
-                if cur_r is not None and cur_r["is_active"]:
-                    update_rule_baseline(
-                        rule["id"], snap.score, snap.effective_level, snap.risk_flag, conn=conn
-                    )
         else:
-            for rule, snap, _ in live_evaluated:
-                if snap.is_stale:
-                    continue
-                cur_r = get_rule(rule["id"], conn=conn)
-                if cur_r is not None and cur_r["is_active"]:
-                    update_rule_baseline(
-                        rule["id"], snap.score, snap.effective_level, snap.risk_flag, conn=conn
-                    )
+            _advance_baselines(conn, evaluated_items)
 
-    if (
-        not is_catchup
-        and pending_stale_by_user
-        and STALE_RETRY_DELAY_SECONDS > 0
-        and getattr(context, "job_queue", None) is not None
-        and context.bot_data.get("stale_retry_scheduled_date") != today_iso
-    ):
-        context.bot_data["stale_retry_scheduled_date"] = today_iso
-        total_stale = sum(len(v) for v in pending_stale_by_user.values())
-        context.job_queue.run_once(
-            daily_briefing_job,
-            when=STALE_RETRY_DELAY_SECONDS,
-            name=f"bond_stale_retry_{today_iso}",
-            data={
-                "is_catchup": True,
-                "target_date": today_iso,
-                "target_rules_by_user": pending_stale_by_user,
-            },
-        )
-        logger.info(
-            "检测到 %d 条待更新规则，已安排 %ds 后自动补查一次 (%s)。",
-            total_stale,
-            STALE_RETRY_DELAY_SECONDS,
-            today_iso,
+    if not is_catchup and pending_stale_by_user:
+        _schedule_catchup(context, today_iso, pending_stale_by_user)
+
+
+def _advance_baselines(
+    conn: sqlite3.Connection,
+    items: list[tuple[dict[str, Any], BondSnapshot, Optional[str]]],
+    pushed_date: Optional[str] = None,
+) -> None:
+    for rule, snap, _ in items:
+        if snap.is_stale or not (get_rule(rule["id"], conn=conn) or {}).get("is_active"):
+            continue
+        update_rule_baseline(
+            rule["id"], snap.score, snap.effective_level, snap.risk_flag,
+            qualification=snap.qualification, pushed_date=pushed_date, conn=conn,
         )

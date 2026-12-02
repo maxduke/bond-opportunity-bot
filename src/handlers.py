@@ -46,6 +46,7 @@ from .formatters import (
     format_rule_list_page,
     format_snapshot_detail,
 )
+from .market import expected_scoring_date
 from .presets import (
     BUCKETS,
     DEFAULT_IMPORT_PRESETS,
@@ -101,16 +102,16 @@ async def evaluate_fund_for_rule(
     prev_snapshot: Optional[dict[str, Any]] = None,
     force_refresh: bool = False,
     expected_date: Optional[str] = None,
-    required_date: Optional[str] = None,
 ) -> tuple[BondSnapshot, dict[str, Any], Any]:
     """Refresh macro/fund cache if needed and evaluate latest BondSnapshot."""
     conn = get_db()
+    expected_date = expected_date or await expected_scoring_date()
     ttl = 0.0 if force_refresh else DATA_CACHE_TTL_HOURS
     await async_ensure_macro_fresh(
-        conn, ttl_hours=ttl, force=force_refresh, required_date=required_date
+        conn, ttl_hours=ttl, force=force_refresh, required_date=expected_date
     )
     await async_ensure_fund_fresh(
-        conn, fund_code, ttl_hours=ttl, force=force_refresh, required_date=required_date
+        conn, fund_code, ttl_hours=ttl, force=force_refresh, required_date=expected_date
     )
 
     meta = await asyncio.to_thread(load_fund_meta_row, conn, fund_code)
@@ -141,6 +142,7 @@ async def evaluate_fund_for_rule(
         preset_is_pure=(preset.is_pure_bond if preset is not None else None),
         expected_date=expected_date,
         prev_snapshot=prev_snapshot,
+        fund_type=(meta or {}).get("fund_type"),
     )
     is_pure = snap.qualification == QUAL_PURE_BOND
     return snap, {"is_pure_bond": is_pure, "meta": meta or {}}, extract_macro_overview(macro_df)
@@ -208,7 +210,9 @@ async def macro_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     msg = await update.message.reply_text("⏳ 正在同步最新中债曲线与资金面数据...")
     conn = get_db()
     try:
-        await async_ensure_macro_fresh(conn, ttl_hours=DATA_CACHE_TTL_HOURS)
+        await async_ensure_macro_fresh(
+            conn, ttl_hours=DATA_CACHE_TTL_HOURS, required_date=await expected_scoring_date()
+        )
         wide = await asyncio.to_thread(load_yield_wide, conn)
         macro_df = prepare_macro_features(wide)
         overview = extract_macro_overview(macro_df)
@@ -303,6 +307,8 @@ async def add_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             level=snap.effective_level,
             risk_flag=snap.risk_flag,
             nav_date=snap.nav_date,
+            qualification=snap.qualification,
+            initialize_baseline=not snap.is_stale,
             conn=conn,
         )
         snap_id = save_snapshot(rule["id"], user_id, snap, is_alert=False, conn=conn)
@@ -329,7 +335,8 @@ async def add_presets_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     failed = []
 
     try:
-        await async_ensure_macro_fresh(conn, ttl_hours=DATA_CACHE_TTL_HOURS)
+        expected_date = await expected_scoring_date()
+        await async_ensure_macro_fresh(conn, ttl_hours=DATA_CACHE_TTL_HOURS, required_date=expected_date)
     except Exception as exc:
         await status_msg.edit_text(f"❌ 同步中债曲线失败: {exc}")
         return
@@ -339,7 +346,7 @@ async def add_presets_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             skipped.append(code)
             continue
         try:
-            snap, info, _ = await evaluate_fund_for_rule(code)
+            snap, info, _ = await evaluate_fund_for_rule(code, expected_date=expected_date)
             rule = create_rule(
                 user_id=user_id,
                 fund_code=code,
@@ -351,6 +358,8 @@ async def add_presets_command(update: Update, context: ContextTypes.DEFAULT_TYPE
                 level=snap.effective_level,
                 risk_flag=snap.risk_flag,
                 nav_date=snap.nav_date,
+                qualification=snap.qualification,
+                initialize_baseline=not snap.is_stale,
                 conn=conn,
             )
             save_snapshot(rule["id"], user_id, snap, is_alert=False, conn=conn)
@@ -431,11 +440,12 @@ async def check_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     failed = []
     overview = None
 
+    expected_date = await expected_scoring_date()
     for rule in rules:
         try:
             prev_snap = get_latest_snapshot(rule["id"], conn=conn)
             snap, _, ov = await evaluate_fund_for_rule(
-                rule["fund_code"], bucket=rule["bucket"], prev_snapshot=prev_snap
+                rule["fund_code"], bucket=rule["bucket"], prev_snapshot=prev_snap, expected_date=expected_date
             )
             if overview is None and ov is not None:
                 overview = ov
@@ -455,7 +465,8 @@ async def check_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
             failed.append((rule, str(exc)))
 
     chunks = format_daily_briefing_chunks(
-        overview, evaluated, failed, header_tag="🔎 <b>手动批量评分查询（不推进告警基线）</b>"
+        overview, evaluated, failed, header_tag="🔎 <b>手动批量评分查询（不推进告警基线）</b>",
+        opportunity_title="最新达标配置窗口",
     )
     await msg.edit_text(chunks[0], parse_mode=ParseMode.HTML)
     for extra in chunks[1:]:
@@ -494,10 +505,11 @@ async def toggle_rule_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         set_rule_active(
             rule_id,
             True,
-            baseline_score=snap.score,
+            baseline_score=None if snap.is_stale else snap.score,
             baseline_level=snap.effective_level,
             baseline_risk_flag=snap.risk_flag,
             nav_date=snap.nav_date,
+            baseline_qual=snap.qualification,
             conn=conn,
         )
         update_rule_observation(
@@ -512,7 +524,8 @@ async def toggle_rule_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         save_snapshot(rule_id, user_id, snap, is_alert=False, conn=conn)
         await msg.edit_text(
-            f"▶️ 已恢复规则 #{rule_id}，并刷新基线: <b>{snap.score:.1f}</b> {snap.effective_level}",
+            f"▶️ 已恢复规则 #{rule_id}。"
+            + ("数据待更新，保留告警基线。" if snap.is_stale else f"当前基线 <b>{snap.score:.1f}</b> {snap.effective_level}"),
             parse_mode=ParseMode.HTML,
         )
     except Exception as exc:
@@ -663,10 +676,11 @@ async def bond_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             set_rule_active(
                 rule_id,
                 True,
-                baseline_score=snap.score,
+                baseline_score=None if snap.is_stale else snap.score,
                 baseline_level=snap.effective_level,
                 baseline_risk_flag=snap.risk_flag,
                 nav_date=snap.nav_date,
+                baseline_qual=snap.qualification,
                 conn=conn,
             )
             update_rule_observation(
@@ -767,7 +781,9 @@ async def refresh_cache_command(update: Update, context: ContextTypes.DEFAULT_TY
     try:
         info = await async_ensure_macro_fresh(conn, ttl_hours=0.0, force=True)
         await msg.edit_text(
-            f"✅ 宏观缓存已刷新：共 {info['n_days']} 个中债交易日，最新日期 {info['max_date']}。"
+            f"{'✅ 宏观缓存已刷新' if info['refreshed'] else '⚠️ 本次未完成宏观刷新'}。"
+            f"中债共 {info['n_days']} 个交易日，完整曲线至 {info['max_date'] or '暂无'}，"
+            f"FDR007 至 {info['repo_max_date'] or '暂无'}。"
         )
     except Exception as exc:
         await msg.edit_text(f"❌ 刷新失败: {exc}")

@@ -24,6 +24,7 @@ from .config import (
     FETCH_RETRY_ATTEMPTS,
     FETCH_RETRY_DELAY_SECONDS,
     MACRO_BACKFILL_YEARS,
+    REPO_CACHE_MAX_AGE_DAYS,
 )
 from .database import db_lock, db_transaction, get_fetch_meta, init_schema, set_fetch_meta
 
@@ -85,6 +86,7 @@ CHINABOND_CURVES = (
 
 _MACRO_REFRESH_LOCKS: dict[int, asyncio.Lock] = {}
 _FUND_REFRESH_LOCKS: dict[int, asyncio.Lock] = {}
+_ACTIVE_REFRESHES: set[asyncio.Task] = set()
 
 
 def _as_float(value: Any) -> Optional[float]:
@@ -231,6 +233,8 @@ def fetch_and_cache_bond_yields(
     end_str: Optional[str] = None,
     refresh: bool = False,
     sleep_seconds: float = 0.5,
+    *,
+    refresh_date: Optional[str] = None,
 ) -> int:
     """Fetch ChinaBond yield curves in ~360-day chunks and persist to SQLite."""
     today = datetime.now(SHANGHAI_TZ).date()
@@ -241,7 +245,7 @@ def fetch_and_cache_bond_yields(
     total_upserted = 0
     for idx, (c_start, c_end) in enumerate(chunks):
         s_iso, e_iso = c_start.isoformat(), c_end.isoformat()
-        if not refresh:
+        if not refresh and not (refresh_date and s_iso <= refresh_date <= e_iso):
             with db_lock():
                 row = conn.execute(
                     """
@@ -282,6 +286,8 @@ def fetch_and_cache_repo_rates(
     end_year: Optional[int] = None,
     refresh: bool = False,
     sleep_seconds: float = 0.3,
+    *,
+    refresh_date: Optional[str] = None,
 ) -> int:
     """Fetch ChinaMoney repo fixing rates (FR/FDR) in yearly chunks and persist."""
     today = datetime.now(SHANGHAI_TZ).date()
@@ -295,7 +301,7 @@ def fetch_and_cache_repo_rates(
             continue
         s_iso, e_iso = c_start.isoformat(), c_end.isoformat()
 
-        if not refresh:
+        if not refresh and not (refresh_date and s_iso <= refresh_date <= e_iso):
             with db_lock():
                 row = conn.execute(
                     "SELECT COUNT(*) AS n_days, MAX(date) AS max_dt FROM repo_rates WHERE date >= ? AND date <= ?",
@@ -338,6 +344,23 @@ def _is_fresh_timestamp(ts_str: Optional[str], ttl_hours: float) -> bool:
     return (datetime.now(SHANGHAI_TZ) - dt) < timedelta(hours=ttl_hours)
 
 
+def _macro_cache_coverage(conn: sqlite3.Connection) -> tuple[int, Optional[str], Optional[str]]:
+    with db_lock():
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS n_days,
+                   MAX(CASE WHEN t.y1 IS NOT NULL AND t.y3 IS NOT NULL AND t.y5 IS NOT NULL
+                            AND t.y10 IS NOT NULL AND m.y3 IS NOT NULL THEN t.date END) AS curve_date,
+                   (SELECT MAX(date) FROM repo_rates WHERE fdr007 IS NOT NULL) AS repo_date
+            FROM bond_yields AS t
+            LEFT JOIN bond_yields AS m ON m.date = t.date AND m.curve_name = ?
+            WHERE t.curve_name = ?
+            """,
+            (CHINABOND_CURVES[1], CHINABOND_CURVES[0]),
+        ).fetchone()
+    return int(row["n_days"]), row["curve_date"], row["repo_date"]
+
+
 def ensure_macro_fresh(
     conn: sqlite3.Connection,
     ttl_hours: float = DATA_CACHE_TTL_HOURS,
@@ -347,24 +370,30 @@ def ensure_macro_fresh(
 ) -> dict[str, Any]:
     """Ensure ChinaBond yields & repo rates cover multi-year history and stay fresh."""
     last_refresh = get_fetch_meta("macro_refreshed_at", conn=conn)
-    with db_lock():
-        row = conn.execute(
-            "SELECT COUNT(DISTINCT date) AS n_days, MAX(date) AS max_dt "
-            "FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
-        ).fetchone()
-    n_days = int(row["n_days"] or 0) if row else 0
-    max_dt = row["max_dt"] if row else None
-
-    needs_date_catchup = bool(required_date and (not max_dt or max_dt < required_date))
-    if not force and not needs_date_catchup and n_days >= 750 and _is_fresh_timestamp(last_refresh, ttl_hours):
-        return {"refreshed": False, "n_days": n_days, "max_date": max_dt}
+    n_days, curve_date, repo_date = _macro_cache_coverage(conn)
+    fetch_target = required_date or curve_date
+    if (
+        not force and n_days >= 750 and fetch_target and curve_date and repo_date
+        and min(curve_date, repo_date) >= fetch_target
+        and _is_fresh_timestamp(last_refresh, ttl_hours)
+    ):
+        return {
+            "refreshed": False, "n_days": n_days, "max_date": curve_date,
+            "repo_degraded": False, "repo_max_date": repo_date,
+        }
 
     today = datetime.now(SHANGHAI_TZ).date()
-    repo_degraded = False
+    repo_failure = None
     if n_days < 750 or force:
         start_dt = date(max(2018, today.year - backfill_years), 1, 1)
-        fetch_and_cache_bond_yields(conn, start_str=start_dt.strftime("%Y%m%d"), refresh=force)
-        fetch_and_cache_repo_rates(conn, start_year=start_dt.year, refresh=force)
+        curve_rows = fetch_and_cache_bond_yields(
+            conn, start_str=start_dt.strftime("%Y%m%d"), refresh=force,
+            refresh_date=required_date if required_date and (curve_date or "") < required_date else None,
+        )
+        repo_rows = fetch_and_cache_repo_rates(
+            conn, start_year=start_dt.year, refresh=force,
+            refresh_date=required_date if required_date and (repo_date or "") < required_date else None,
+        )
     else:
         tail_start = today - timedelta(days=30)
         s_arg, e_arg = tail_start.strftime("%Y%m%d"), today.strftime("%Y%m%d")
@@ -372,46 +401,39 @@ def ensure_macro_fresh(
             lambda: ak.bond_china_yield(start_date=s_arg, end_date=e_arg),
             f"bond_china_yield({s_arg}..{e_arg})",
         )
-        _upsert_bond_yield_df(conn, df_y)
+        curve_rows = _upsert_bond_yield_df(conn, df_y)
         try:
             df_r = _call_with_retries(
                 lambda: ak.repo_rate_hist(start_date=s_arg, end_date=e_arg),
                 f"repo_rate_hist({s_arg}..{e_arg})",
             )
-            _upsert_repo_df(conn, df_r)
+            repo_rows = _upsert_repo_df(conn, df_r)
         except Exception as exc:
-            with db_lock():
-                y_row = conn.execute(
-                    "SELECT MAX(date) AS max_y FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
-                ).fetchone()
-                r_row = conn.execute("SELECT MAX(date) AS max_r FROM repo_rates").fetchone()
-            max_y = y_row["max_y"] if y_row else None
-            max_r = r_row["max_r"] if r_row else None
-            ref_dt = date.fromisoformat(max_y) if max_y else today
-            if max_r and (ref_dt - date.fromisoformat(max_r)).days <= 7:
-                repo_degraded = True
-                logger.warning(
-                    "repo_rate_hist 增量刷新失败，优雅降级使用最近缓存回购利率 (%s): %s",
-                    max_r,
-                    exc,
-                )
-            else:
-                raise
+            repo_failure = exc
+            repo_rows = 0
 
-    if not repo_degraded:
+    n_days, curve_date, repo_date = _macro_cache_coverage(conn)
+    target_date = required_date or curve_date or today.isoformat()
+    repo_degraded = bool(repo_date and (
+        date.fromisoformat(target_date) - date.fromisoformat(repo_date)
+    ).days <= REPO_CACHE_MAX_AGE_DAYS and (repo_failure is not None or repo_date < target_date))
+    if repo_failure is not None:
+        if not repo_degraded:
+            raise repo_failure
+        logger.warning("回购利率刷新失败，暂用 %s 的缓存: %s", repo_date, repo_failure)
+
+    refreshed = bool(curve_rows and repo_rows and curve_date and repo_date
+                     and min(curve_date, repo_date) >= target_date)
+    if refreshed:
         set_fetch_meta("macro_refreshed_at", datetime.now(SHANGHAI_TZ).isoformat(), conn=conn)
-    with db_lock():
-        row2 = conn.execute(
-            "SELECT COUNT(DISTINCT date) AS n_days, MAX(date) AS max_dt "
-            "FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
-        ).fetchone()
-        r_row2 = conn.execute("SELECT MAX(date) AS max_r FROM repo_rates").fetchone()
+    else:
+        set_fetch_meta("macro_refreshed_at", None, conn=conn)
     return {
-        "refreshed": True,
-        "n_days": int(row2["n_days"] or 0),
-        "max_date": row2["max_dt"],
+        "refreshed": refreshed,
+        "n_days": n_days,
+        "max_date": curve_date,
         "repo_degraded": repo_degraded,
-        "repo_max_date": r_row2["max_r"] if r_row2 else None,
+        "repo_max_date": repo_date,
     }
 
 
@@ -754,23 +776,18 @@ async def async_ensure_macro_fresh(
 ) -> dict[str, Any]:
     loop_id = id(asyncio.get_running_loop())
     lock = _MACRO_REFRESH_LOCKS.setdefault(loop_id, asyncio.Lock())
-    async with lock:
-        with db_lock():
-            row = conn.execute(
-                "SELECT COUNT(DISTINCT date) AS n_days FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
-            ).fetchone()
-        is_backfill = force or (int(row["n_days"] or 0) if row else 0) < 750
-        timeout_budget = (
-            max(300.0, AKSHARE_CALL_TIMEOUT_SECONDS * 12)
-            if is_backfill
-            else AKSHARE_CALL_TIMEOUT_SECONDS * (FETCH_RETRY_ATTEMPTS + 1) + 10.0
-        )
-        return await asyncio.wait_for(
-            asyncio.to_thread(
-                ensure_macro_fresh, conn, ttl_hours, backfill_years, force, required_date
-            ),
-            timeout=timeout_budget,
-        )
+    with db_lock():
+        n_days = conn.execute(
+            "SELECT COUNT(*) FROM bond_yields WHERE curve_name = ?", (CHINABOND_CURVES[0],)
+        ).fetchone()[0]
+    timeout_budget = (
+        max(300.0, AKSHARE_CALL_TIMEOUT_SECONDS * 12)
+        if force or n_days < 750
+        else AKSHARE_CALL_TIMEOUT_SECONDS * (FETCH_RETRY_ATTEMPTS + 1) + 10.0
+    )
+    return await _run_refresh(
+        lock, timeout_budget, ensure_macro_fresh, conn, ttl_hours, backfill_years, force, required_date
+    )
 
 
 async def async_ensure_fund_fresh(
@@ -782,12 +799,29 @@ async def async_ensure_fund_fresh(
 ) -> dict[str, Any]:
     loop_id = id(asyncio.get_running_loop())
     lock = _FUND_REFRESH_LOCKS.setdefault(loop_id, asyncio.Lock())
-    async with lock:
-        timeout_budget = AKSHARE_CALL_TIMEOUT_SECONDS * (FETCH_RETRY_ATTEMPTS + 1) + 10.0
-        return await asyncio.wait_for(
-            asyncio.to_thread(ensure_fund_fresh, conn, code, ttl_hours, force, required_date),
-            timeout=timeout_budget,
-        )
+    timeout_budget = AKSHARE_CALL_TIMEOUT_SECONDS * (FETCH_RETRY_ATTEMPTS + 1) + 10.0
+    return await _run_refresh(lock, timeout_budget, ensure_fund_fresh, conn, code, ttl_hours, force, required_date)
+
+
+async def _run_refresh(lock: asyncio.Lock, timeout: float, refresh: Callable, *args) -> dict[str, Any]:
+    await lock.acquire()
+    worker = asyncio.create_task(asyncio.to_thread(refresh, *args))
+    _ACTIVE_REFRESHES.add(worker)
+
+    def finished(task: asyncio.Task) -> None:
+        _ACTIVE_REFRESHES.discard(task)
+        lock.release()
+        if not task.cancelled():
+            task.exception()
+
+    # The caller can time out, but the running thread owns the lock until its last write.
+    worker.add_done_callback(finished)
+    return await asyncio.wait_for(asyncio.shield(worker), timeout)
+
+
+async def wait_for_refreshes() -> None:
+    if _ACTIVE_REFRESHES:
+        await asyncio.gather(*_ACTIVE_REFRESHES, return_exceptions=True)
 
 
 def ensure_research_dataset(
@@ -832,12 +866,9 @@ def load_yield_wide(conn: sqlite3.Connection) -> pd.DataFrame:
 
     wide = pd.concat(frames, axis=1).sort_index()
 
-    if not df_r.empty:
-        df_r["date"] = pd.to_datetime(df_r["date"])
-        df_r = df_r.set_index("date").sort_index()
-        wide = wide.join(df_r, how="left")
-
-    return wide.reset_index()
+    df_r["date"] = pd.to_datetime(df_r["date"])
+    repo = df_r.set_index("date").sort_index().astype(float)
+    return wide.join(repo, how="left").reset_index()
 
 
 def load_fund_nav(conn: sqlite3.Connection, code: str) -> pd.DataFrame:
