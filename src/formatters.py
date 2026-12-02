@@ -58,6 +58,11 @@ def format_macro_overview(overview: Optional[MacroOverview]) -> str:
     if overview is None:
         return "⚠️ 暂无中债收益率曲线数据，请稍后重试或执行 /refresh。"
 
+    repo_lag = (
+        f" [缓存 {_esc(overview.repo_date)}]"
+        if overview.repo_date and overview.repo_date < overview.date
+        else ""
+    )
     lines = [
         f"🏦 <b>中债利率与利差全景</b> ({_esc(overview.date)})",
         f"• 1Y 国债: <code>{_fmt_num(overview.tsy_y1, '.2f', '%')}</code> (3Y分位 {_fmt_pct01(overview.tsy_y1_pct3y)})",
@@ -65,7 +70,7 @@ def format_macro_overview(overview: Optional[MacroOverview]) -> str:
         f"• 5Y 国债: <code>{_fmt_num(overview.tsy_y5, '.2f', '%')}</code> (3Y分位 {_fmt_pct01(overview.tsy_y5_pct3y)})",
         f"• 10Y 国债: <code>{_fmt_num(overview.tsy_y10, '.2f', '%')}</code> (3Y分位 {_fmt_pct01(overview.tsy_y10_pct3y)})",
         f"• 30Y 国债: <code>{_fmt_num(overview.tsy_y30, '.2f', '%')}</code>",
-        f"• 资金面 FDR007: <code>{_fmt_num(overview.fdr007, '.2f', '%')}</code> (20日均 {_fmt_num(overview.fdr007_ma20, '.2f', '%')})",
+        f"• 资金面 FDR007: <code>{_fmt_num(overview.fdr007, '.2f', '%')}</code> (20日均 {_fmt_num(overview.fdr007_ma20, '.2f', '%')}){repo_lag}",
         f"• AAA 3Y信用利差: <code>{_fmt_num(overview.credit_3y_bps, '.0f', ' bps')}</code> (3Y分位 {_fmt_pct01(overview.credit_3y_pct3y)})",
         f"• AAA 5Y信用利差: <code>{_fmt_num(overview.credit_5y_bps, '.0f', ' bps')}</code> (3Y分位 {_fmt_pct01(overview.credit_5y_pct3y)})",
     ]
@@ -302,6 +307,11 @@ def format_daily_briefing_chunks(
     lines = [header_tag]
 
     if overview is not None:
+        repo_lag = (
+            f" [缓存:{_esc(overview.repo_date)}]"
+            if overview.repo_date and overview.repo_date < overview.date
+            else ""
+        )
         lines.append(
             f"🏦 中债 ({_esc(overview.date)}): "
             f"1Y <code>{_fmt_num(overview.tsy_y1, '.2f', '%')}</code> | "
@@ -310,7 +320,7 @@ def format_daily_briefing_chunks(
             f"10Y <code>{_fmt_num(overview.tsy_y10, '.2f', '%')}</code>"
         )
         lines.append(
-            f"💧 FDR007_MA20 <code>{_fmt_num(overview.fdr007_ma20, '.2f', '%')}</code> | "
+            f"💧 FDR007_MA20 <code>{_fmt_num(overview.fdr007_ma20, '.2f', '%')}</code>{repo_lag} | "
             f"AAA3Y信用利差 <code>{_fmt_num(overview.credit_3y_bps, '.0f', 'bps')}</code> "
             f"(3Y分位 {_fmt_pct01(overview.credit_3y_pct3y)})"
         )

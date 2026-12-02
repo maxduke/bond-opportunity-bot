@@ -18,7 +18,7 @@ from .bond_data import (
     load_fund_nav,
     load_yield_wide,
 )
-from .config import ADMIN_USER_ID, DATA_CACHE_TTL_HOURS
+from .config import ADMIN_USER_ID, DATA_CACHE_TTL_HOURS, STALE_RETRY_DELAY_SECONDS
 from .database import (
     get_briefing_mode,
     get_db,
@@ -110,7 +110,18 @@ def evaluate_smart_trigger(rule: dict[str, Any], snap: BondSnapshot) -> Optional
 
 async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Run daily scheduled briefing across whitelisted subscribers with per-fund deduplication."""
+    job_obj = getattr(context, "job", None)
+    job_data = getattr(job_obj, "data", None) or {}
+    is_catchup = bool(job_data.get("is_catchup", False))
+    catchup_date: Optional[str] = job_data.get("target_date")
+    target_rules_by_user: Optional[dict[int, set[int]]] = job_data.get("target_rules_by_user")
+
     now = datetime.now(SHANGHAI_TZ)
+    today_iso = now.date().isoformat()
+    if is_catchup and catchup_date and today_iso != catchup_date:
+        logger.info("已跨日 (%s -> %s)，跳过前一交易日的延迟补查。", catchup_date, today_iso)
+        return
+
     trading = await async_is_trading_day(now.date())
     if trading is False:
         logger.info("非交易日 (%s)，跳过债基简报。", now.date())
@@ -128,7 +139,6 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 logger.warning("通知管理员日历异常失败: %s", exc)
         return
 
-    today_iso = now.date().isoformat()
     conn = get_db()
     subscribers = list_briefing_subscribers(conn=conn)
     if not subscribers:
@@ -158,6 +168,9 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     for sub in subscribers:
         uid = int(sub["user_id"])
         rules = list_user_rules(uid, active_only=True, conn=conn)
+        if is_catchup and target_rules_by_user is not None:
+            allowed_ids = target_rules_by_user.get(uid, set())
+            rules = [r for r in rules if int(r["id"]) in allowed_ids]
         if rules:
             user_rules[uid] = rules
             for r in rules:
@@ -177,6 +190,8 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             fund_cache[code] = (meta, nav_df, None)
         except Exception as exc:
             fund_cache[code] = (None, None, str(exc))
+
+    pending_stale_by_user: dict[int, set[int]] = {}
 
     for sub in subscribers:
         uid = int(sub["user_id"])
@@ -273,15 +288,31 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if not live_evaluated and not live_failed:
             continue
 
-        smart_triggered = any(note is not None for _, _, note in live_evaluated) or bool(live_failed)
-        should_send = (live_mode == "on") or (live_mode == "smart" and smart_triggered)
+        if not is_catchup:
+            for r, s, _ in live_evaluated:
+                if s.is_stale:
+                    pending_stale_by_user.setdefault(uid, set()).add(int(r["id"]))
 
-        if should_send:
+        smart_triggered = any(note is not None for _, _, note in live_evaluated) or bool(live_failed)
+        if is_catchup:
+            has_newly_fresh = any(not s.is_stale for _, s, _ in live_evaluated)
+            should_send = (live_mode == "on" and (has_newly_fresh or bool(live_failed))) or (
+                live_mode == "smart" and smart_triggered
+            )
+            tag = (
+                "🔔 <b>智能巡检补查触发通知</b>"
+                if live_mode == "smart"
+                else "🔄 <b>晚间延迟数据补发简报</b>"
+            )
+        else:
+            should_send = (live_mode == "on") or (live_mode == "smart" and smart_triggered)
             tag = (
                 "🔔 <b>智能巡检触发通知</b>"
                 if live_mode == "smart"
                 else "📊 <b>每日债基机会与风控简报</b>"
             )
+
+        if should_send:
             chunks = format_daily_briefing_chunks(
                 overview, live_evaluated, live_failed, header_tag=tag
             )
@@ -311,3 +342,29 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     update_rule_baseline(
                         rule["id"], snap.score, snap.effective_level, snap.risk_flag, conn=conn
                     )
+
+    if (
+        not is_catchup
+        and pending_stale_by_user
+        and STALE_RETRY_DELAY_SECONDS > 0
+        and getattr(context, "job_queue", None) is not None
+        and context.bot_data.get("stale_retry_scheduled_date") != today_iso
+    ):
+        context.bot_data["stale_retry_scheduled_date"] = today_iso
+        total_stale = sum(len(v) for v in pending_stale_by_user.values())
+        context.job_queue.run_once(
+            daily_briefing_job,
+            when=STALE_RETRY_DELAY_SECONDS,
+            name=f"bond_stale_retry_{today_iso}",
+            data={
+                "is_catchup": True,
+                "target_date": today_iso,
+                "target_rules_by_user": pending_stale_by_user,
+            },
+        )
+        logger.info(
+            "检测到 %d 条待更新规则，已安排 %ds 后自动补查一次 (%s)。",
+            total_stale,
+            STALE_RETRY_DELAY_SECONDS,
+            today_iso,
+        )

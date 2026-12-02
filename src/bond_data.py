@@ -130,18 +130,20 @@ def _iter_date_chunks(start_dt: date, end_dt: date, max_days: int) -> list[tuple
 def _call_with_retries(
     func: Callable[[], Any],
     description: str,
-    attempts: int = FETCH_RETRY_ATTEMPTS,
-    delay_seconds: float = FETCH_RETRY_DELAY_SECONDS,
+    attempts: Optional[int] = None,
+    delay_seconds: Optional[float] = None,
 ) -> Any:
+    max_attempts = FETCH_RETRY_ATTEMPTS if attempts is None else attempts
+    wait_sec = FETCH_RETRY_DELAY_SECONDS if delay_seconds is None else delay_seconds
     last_exc: Optional[Exception] = None
-    for attempt in range(1, max(1, attempts) + 1):
+    for attempt in range(1, max(1, max_attempts) + 1):
         try:
             return func()
         except Exception as exc:
             last_exc = exc
-            logger.warning("%s 第 %d/%d 次失败: %s", description, attempt, attempts, exc)
-            if attempt < attempts and delay_seconds > 0:
-                time.sleep(delay_seconds)
+            logger.warning("%s 第 %d/%d 次失败: %s", description, attempt, max_attempts, exc)
+            if attempt < max_attempts and wait_sec > 0:
+                time.sleep(wait_sec)
     if last_exc is not None:
         raise last_exc
     return None
@@ -358,6 +360,7 @@ def ensure_macro_fresh(
         return {"refreshed": False, "n_days": n_days, "max_date": max_dt}
 
     today = datetime.now(SHANGHAI_TZ).date()
+    repo_degraded = False
     if n_days < 750 or force:
         start_dt = date(max(2018, today.year - backfill_years), 1, 1)
         fetch_and_cache_bond_yields(conn, start_str=start_dt.strftime("%Y%m%d"), refresh=force)
@@ -370,22 +373,45 @@ def ensure_macro_fresh(
             f"bond_china_yield({s_arg}..{e_arg})",
         )
         _upsert_bond_yield_df(conn, df_y)
-        df_r = _call_with_retries(
-            lambda: ak.repo_rate_hist(start_date=s_arg, end_date=e_arg),
-            f"repo_rate_hist({s_arg}..{e_arg})",
-        )
-        _upsert_repo_df(conn, df_r)
+        try:
+            df_r = _call_with_retries(
+                lambda: ak.repo_rate_hist(start_date=s_arg, end_date=e_arg),
+                f"repo_rate_hist({s_arg}..{e_arg})",
+            )
+            _upsert_repo_df(conn, df_r)
+        except Exception as exc:
+            with db_lock():
+                y_row = conn.execute(
+                    "SELECT MAX(date) AS max_y FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
+                ).fetchone()
+                r_row = conn.execute("SELECT MAX(date) AS max_r FROM repo_rates").fetchone()
+            max_y = y_row["max_y"] if y_row else None
+            max_r = r_row["max_r"] if r_row else None
+            ref_dt = date.fromisoformat(max_y) if max_y else today
+            if max_r and (ref_dt - date.fromisoformat(max_r)).days <= 7:
+                repo_degraded = True
+                logger.warning(
+                    "repo_rate_hist 增量刷新失败，优雅降级使用最近缓存回购利率 (%s): %s",
+                    max_r,
+                    exc,
+                )
+            else:
+                raise
 
-    set_fetch_meta("macro_refreshed_at", datetime.now(SHANGHAI_TZ).isoformat(), conn=conn)
+    if not repo_degraded:
+        set_fetch_meta("macro_refreshed_at", datetime.now(SHANGHAI_TZ).isoformat(), conn=conn)
     with db_lock():
         row2 = conn.execute(
             "SELECT COUNT(DISTINCT date) AS n_days, MAX(date) AS max_dt "
             "FROM bond_yields WHERE curve_name = '中债国债收益率曲线'"
         ).fetchone()
+        r_row2 = conn.execute("SELECT MAX(date) AS max_r FROM repo_rates").fetchone()
     return {
         "refreshed": True,
         "n_days": int(row2["n_days"] or 0),
         "max_date": row2["max_dt"],
+        "repo_degraded": repo_degraded,
+        "repo_max_date": r_row2["max_r"] if r_row2 else None,
     }
 
 

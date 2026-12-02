@@ -463,3 +463,97 @@ def test_calendar_coverage_warning_and_dotenv_loader(tmp_path, monkeypatch):
     assert config.os.environ["FOO_TEST_KEY"] == "from_file"
     assert config.os.environ["ALREADY_SET_KEY"] == "from_env"
 
+
+def test_stale_rule_schedules_bounded_once_catchup_and_sends_only_late_rules(temp_db, monkeypatch):
+    set_briefing_mode(1001, "on", conn=temp_db)
+    r_fresh = create_rule(
+        1001, "007194", "长城短债A", "short_credit", True, 60.0,
+        score=50.0, level="WATCH", risk_flag=False, nav_date="2026-11-30", conn=temp_db
+    )
+    r_late = create_rule(
+        1001, "015736", "长盛盛裕纯债D", "mid_long_credit", True, 60.0,
+        score=50.0, level="WATCH", risk_flag=False, nav_date="2026-11-30", conn=temp_db
+    )
+
+    late_is_stale = True
+    fund_fetches: list[str] = []
+
+    async def fake_trading(d):
+        return True
+
+    async def fake_macro(conn, **kwargs):
+        return {"refreshed": True}
+
+    async def fake_fund(conn, code, **kwargs):
+        fund_fetches.append(code)
+        return {"cached": False}
+
+    def fake_eval(fund_code, fund_name, **kwargs):
+        if fund_code == "007194":
+            return _make_snap("007194", "长城短债A", 55.0, "WATCH", is_stale=False)
+        return _make_snap(
+            "015736",
+            "长盛盛裕纯债D",
+            72.0,
+            "MODERATE",
+            is_stale=late_is_stale,
+            stale_reasons=("基金净值仍停留在 2026-12-01",) if late_is_stale else (),
+        )
+
+    monkeypatch.setattr(jobs, "async_is_trading_day", fake_trading)
+    monkeypatch.setattr(jobs, "async_ensure_macro_fresh", fake_macro)
+    monkeypatch.setattr(jobs, "async_ensure_fund_fresh", fake_fund)
+    monkeypatch.setattr(jobs, "load_yield_wide", lambda conn: object())
+    monkeypatch.setattr(jobs, "prepare_macro_features", lambda w: object())
+    monkeypatch.setattr(jobs, "extract_macro_overview", lambda m: _make_overview())
+    monkeypatch.setattr(jobs, "load_fund_meta_row", lambda conn, code: {"name": code, "stock_pct": 0.0})
+    monkeypatch.setattr(jobs, "load_fund_nav", lambda conn, code: SimpleNamespace(empty=False))
+    monkeypatch.setattr(jobs, "evaluate_latest_snapshot", fake_eval)
+
+    scheduled_once: list[dict] = []
+
+    class FakeJobQueue:
+        def run_once(self, callback, when, name=None, data=None):
+            scheduled_once.append({"callback": callback, "when": when, "name": name, "data": data})
+
+    sent: list[str] = []
+
+    async def fake_send(chat_id, text, **kwargs):
+        sent.append(text)
+
+    bot_data: dict = {}
+    jq = FakeJobQueue()
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=fake_send), bot_data=bot_data, job_queue=jq, job=None)
+
+    # 1. Initial 21:30 run: r_fresh advances baseline, r_late stays at 50.0, 1 retry scheduled
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert len(sent) == 1
+    assert get_rule(r_fresh["id"], conn=temp_db)["alert_baseline_score"] == 55.0
+    assert get_rule(r_late["id"], conn=temp_db)["alert_baseline_score"] == 50.0
+    assert len(scheduled_once) == 1
+    assert scheduled_once[0]["data"]["target_rules_by_user"] == {1001: {r_late["id"]}}
+
+    # 2. Running initial job again on same day must NOT schedule a second retry
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert len(scheduled_once) == 1
+
+    # 3. Late NAV arrives before catch-up fires: ONLY 015736 is fetched & sent, no duplicate 007194
+    late_is_stale = False
+    fund_fetches.clear()
+    sent.clear()
+    ctx_catchup = SimpleNamespace(
+        bot=SimpleNamespace(send_message=fake_send),
+        bot_data=bot_data,
+        job_queue=jq,
+        job=SimpleNamespace(data=scheduled_once[0]["data"]),
+    )
+    asyncio.run(jobs.daily_briefing_job(ctx_catchup))
+
+    assert fund_fetches == ["015736"]
+    assert len(sent) == 1
+    assert "晚间延迟数据补发简报" in sent[0]
+    assert "015736" in sent[0]
+    assert "007194" not in sent[0]
+    assert get_rule(r_late["id"], conn=temp_db)["alert_baseline_score"] == 72.0
+
+

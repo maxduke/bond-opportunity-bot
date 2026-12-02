@@ -94,6 +94,7 @@ class MacroOverview:
     credit_3y_pct3y: Optional[float]
     credit_5y_bps: Optional[float]
     credit_5y_pct3y: Optional[float]
+    repo_date: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -225,6 +226,10 @@ def prepare_macro_features(wide: pd.DataFrame) -> pd.DataFrame:
     df = wide.sort_values("date").reset_index(drop=True).copy()
     df["date"] = pd.to_datetime(df["date"])
     df["macro_date"] = df["date"]
+    if "fdr007" in df.columns:
+        df["repo_obs_date"] = df["date"].where(df["fdr007"].notna()).ffill(limit=5)
+    else:
+        df["repo_obs_date"] = pd.NaT
 
     for col in ("fdr007", "fr007", "tsy_y1", "tsy_y3", "tsy_y5", "tsy_y10", "tsy_y30", "mtn_y3", "mtn_y5"):
         if col in df.columns:
@@ -360,6 +365,10 @@ def extract_macro_overview(macro_df: pd.DataFrame) -> Optional[MacroOverview]:
     last = valid.iloc[-1]
     dt_val = last["date"]
     dt_str = dt_val.strftime("%Y-%m-%d") if hasattr(dt_val, "strftime") else str(dt_val)[:10]
+    repo_dt_val = last.get("repo_obs_date")
+    repo_dt_str: Optional[str] = None
+    if repo_dt_val is not None and not pd.isna(repo_dt_val):
+        repo_dt_str = repo_dt_val.strftime("%Y-%m-%d") if hasattr(repo_dt_val, "strftime") else str(repo_dt_val)[:10]
     return MacroOverview(
         date=dt_str,
         tsy_y1=_finite_or_none(last.get("tsy_y1")),
@@ -377,6 +386,7 @@ def extract_macro_overview(macro_df: pd.DataFrame) -> Optional[MacroOverview]:
         credit_3y_pct3y=_finite_or_none(last.get("credit_3y_pct_3y")),
         credit_5y_bps=_finite_or_none(last.get("credit_5y_bps")),
         credit_5y_pct3y=_finite_or_none(last.get("credit_5y_pct_3y")),
+        repo_date=repo_dt_str,
     )
 
 

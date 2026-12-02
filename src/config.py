@@ -96,6 +96,8 @@ MACRO_BACKFILL_YEARS = _parse_int("MACRO_BACKFILL_YEARS", 4) or 4
 FETCH_RETRY_ATTEMPTS = _parse_int("FETCH_RETRY_ATTEMPTS", 3) or 3
 FETCH_RETRY_DELAY_SECONDS = _parse_float("FETCH_RETRY_DELAY_SECONDS", 3.0)
 AKSHARE_CALL_TIMEOUT_SECONDS = _parse_float("AKSHARE_CALL_TIMEOUT_SECONDS", 25.0)
+_PARSED_STALE_RETRY = _parse_int("STALE_RETRY_DELAY_SECONDS", 2700)
+STALE_RETRY_DELAY_SECONDS = 2700 if _PARSED_STALE_RETRY is None else _PARSED_STALE_RETRY
 
 OPPORTUNITY_LEVEL_LABELS = {
     "NEUTRAL": "中性",
@@ -127,6 +129,8 @@ def validate_config() -> None:
         errors.append("BOND_ALERT_THRESHOLD 必须在 0–100 之间")
     if MACRO_BACKFILL_YEARS < 1:
         errors.append("MACRO_BACKFILL_YEARS 必须 >= 1")
+    if STALE_RETRY_DELAY_SECONDS < 0:
+        errors.append("STALE_RETRY_DELAY_SECONDS 不能为负数")
     if errors:
         for err in errors:
             logger.critical("配置错误: %s", err)

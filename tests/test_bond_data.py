@@ -135,3 +135,88 @@ def test_default_requests_timeout_is_injected(monkeypatch):
     sess.request("GET", "https://example.com")
     assert captured["timeout"] == (10.0, 25.0)
 
+
+def test_ensure_macro_fresh_degrades_when_repo_fails_with_recent_cache(tmp_path, monkeypatch):
+    import pandas as pd
+    from src.formatters import format_macro_overview
+    from src.scoring import extract_macro_overview, prepare_macro_features
+
+    conn = db_init(tmp_path / "repo_degrade.db", admin_user_id=1001)
+    try:
+        # Seed >= 750 days of ChinaBond Treasury yields so incremental path runs
+        b_dates = pd.bdate_range("2023-01-02", periods=760)
+        rows = [
+            ("中债国债收益率曲线", d.strftime("%Y-%m-%d"), 1.2, 1.25, 1.3, 1.4, 1.5, 1.6, 1.7, 2.1)
+            for d in b_dates[:-1]
+        ]
+        conn.executemany("INSERT INTO bond_yields VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        conn.commit()
+
+        last_dt = b_dates[-1].strftime("%Y-%m-%d")
+        prev_dt = b_dates[-2].strftime("%Y-%m-%d")
+
+        def fake_yield(start_date, end_date):
+            return pd.DataFrame(
+                [
+                    {
+                        "曲线名称": "中债国债收益率曲线",
+                        "日期": last_dt,
+                        "3月": 1.2,
+                        "6月": 1.25,
+                        "1年": 1.3,
+                        "3年": 1.4,
+                        "5年": 1.5,
+                        "7年": 1.6,
+                        "10年": 1.7,
+                        "30年": 2.1,
+                    },
+                    {
+                        "曲线名称": "中债中短期票据收益率曲线(AAA)",
+                        "日期": last_dt,
+                        "3月": 1.4,
+                        "6月": 1.45,
+                        "1年": 1.5,
+                        "3年": 1.85,
+                        "5年": 1.95,
+                        "7年": 2.0,
+                        "10年": 2.1,
+                        "30年": None,
+                    },
+                ]
+            )
+
+        def failing_repo(start_date, end_date):
+            raise TimeoutError("chinamoney timeout")
+
+        monkeypatch.setattr(bond_data.ak, "bond_china_yield", fake_yield)
+        monkeypatch.setattr(bond_data.ak, "repo_rate_hist", failing_repo)
+        monkeypatch.setattr(bond_data, "FETCH_RETRY_DELAY_SECONDS", 0.0)
+
+        # Case 1: Empty repo_rates -> cannot degrade, must raise
+        with pytest.raises(TimeoutError):
+            bond_data.ensure_macro_fresh(conn, ttl_hours=0.0)
+
+        # Case 2: Recent repo_rates cached (<= 7 days behind latest yield date) -> degrades cleanly
+        for d in b_dates[-25:-1]:
+            conn.execute(
+                "INSERT INTO repo_rates VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (d.strftime("%Y-%m-%d"), 1.3, 1.4, 1.42, 1.28, 1.38, 1.40),
+            )
+        conn.commit()
+
+        info = bond_data.ensure_macro_fresh(conn, ttl_hours=0.0)
+        assert info["repo_degraded"] is True
+        assert info["repo_max_date"] == prev_dt
+
+        wide = bond_data.load_yield_wide(conn)
+        macro_df = prepare_macro_features(wide)
+        ov = extract_macro_overview(macro_df)
+        assert ov is not None
+        assert ov.date == last_dt
+        assert ov.repo_date == prev_dt
+        rendered = format_macro_overview(ov)
+        assert f"缓存 {prev_dt}" in rendered
+    finally:
+        db_close()
+
+
