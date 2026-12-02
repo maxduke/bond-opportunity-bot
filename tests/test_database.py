@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from src.database import (
+    SCHEMA_SQL,
     add_whitelist,
     create_rule,
     db_close,
@@ -13,6 +16,7 @@ from src.database import (
     get_rule,
     get_snapshot_by_id,
     is_whitelisted,
+    init_schema,
     list_briefing_subscribers,
     save_snapshot,
     set_briefing_mode,
@@ -134,5 +138,34 @@ def test_whitelist_briefing_and_rule_baseline_isolation(tmp_path):
 
         assert delete_rule(rule["id"], conn=conn) is True
         assert get_snapshot_by_id(snap_id, conn=conn) is None
+    finally:
+        db_close()
+
+
+def test_rule_baseline_migrates_existing_database(tmp_path):
+    path = tmp_path / "before_qualification.db"
+    old_schema = SCHEMA_SQL.replace("    alert_baseline_qual TEXT,\n", "").replace("    last_pushed_date TEXT,\n", "")
+    with sqlite3.connect(path) as conn:
+        conn.executescript(old_schema)
+        conn.execute(
+            """
+            INSERT INTO bond_rules
+                (user_id, fund_code, bucket, is_pure_bond, alert_baseline_score, created_at, updated_at)
+            VALUES (1, '015736', 'mid_long_credit', 0, 80, '2026-12-01', '2026-12-01')
+            """
+        )
+    conn.close()
+
+    upgraded = db_init(path, admin_user_id=1)
+    try:
+        rule = get_rule(1, conn=upgraded)
+        assert rule["alert_baseline_score"] == 80.0
+        assert rule["alert_baseline_qual"] == "equity_hybrid"
+        assert rule["last_pushed_date"] is None
+        update_rule_baseline(1, 80.0, "STRONG", False, conn=upgraded, qualification="pure_bond", pushed_date="2026-12-02")
+        init_schema(upgraded)
+        rule = get_rule(1, conn=upgraded)
+        assert rule["alert_baseline_qual"] == "pure_bond"
+        assert rule["last_pushed_date"] == "2026-12-02"
     finally:
         db_close()

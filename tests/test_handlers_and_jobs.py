@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -20,7 +20,7 @@ from src.database import (
     set_briefing_mode,
     set_rule_active,
 )
-from src.formatters import format_daily_briefing_chunks
+from src.formatters import format_check_summary, format_daily_briefing_chunks
 from src.scoring import QUAL_EQUITY_HYBRID, QUAL_PURE_BOND, QUAL_UNVERIFIED, BondSnapshot, MacroOverview
 
 
@@ -198,6 +198,7 @@ def test_addpresets_imports_nine_funds_idempotently(temp_db, monkeypatch):
 
     monkeypatch.setattr(handlers, "async_ensure_macro_fresh", fake_macro)
     monkeypatch.setattr(handlers, "evaluate_fund_for_rule", fake_eval)
+    monkeypatch.setattr(handlers, "expected_scoring_date", AsyncMock(return_value="2026-12-01"))
 
     msg = _FakeMessage("/addpresets")
     upd = SimpleNamespace(effective_user=SimpleNamespace(id=1001), message=msg, callback_query=None)
@@ -395,7 +396,8 @@ def test_mid_job_unsubscription_and_rule_pause_aborts_send(temp_db, monkeypatch)
     assert get_rule(r1["id"], conn=temp_db)["alert_baseline_score"] == 50.0
 
 
-def test_50_rules_split_under_telegram_limit_and_partial_failure_keeps_baseline(temp_db, monkeypatch):
+@pytest.mark.parametrize("interrupt", ["send_failure", "unsubscribe"])
+def test_50_rules_split_under_telegram_limit_and_partial_failure_keeps_baseline(temp_db, monkeypatch, interrupt):
     set_briefing_mode(1001, "on", conn=temp_db)
     items = []
     rules_created = []
@@ -440,12 +442,14 @@ def test_50_rules_split_under_telegram_limit_and_partial_failure_keeps_baseline(
     async def partial_fail_send(chat_id, text, **kwargs):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if interrupt == "unsubscribe":
+            set_briefing_mode(1001, "off", conn=temp_db)
+        elif calls == 2:
             raise RuntimeError("chunk 2 failed")
 
     ctx = SimpleNamespace(bot=SimpleNamespace(send_message=partial_fail_send), bot_data={})
     asyncio.run(jobs.daily_briefing_job(ctx))
-    assert calls == 2
+    assert calls == (1 if interrupt == "unsubscribe" else 2)
     assert get_rule(rules_created[0]["id"], conn=temp_db)["alert_baseline_score"] == 50.0
 
 
@@ -464,7 +468,11 @@ def test_calendar_coverage_warning_and_dotenv_loader(tmp_path, monkeypatch):
     assert config.os.environ["ALREADY_SET_KEY"] == "from_env"
 
 
-def test_stale_rule_schedules_bounded_once_catchup_and_sends_only_late_rules(temp_db, monkeypatch):
+@pytest.mark.parametrize("initial_state", ["stale", "timeout"])
+@pytest.mark.parametrize("already_pushed", [False, True])
+def test_stale_rule_schedules_bounded_once_catchup_and_sends_only_late_rules(
+    temp_db, monkeypatch, initial_state, already_pushed,
+):
     set_briefing_mode(1001, "on", conn=temp_db)
     r_fresh = create_rule(
         1001, "007194", "长城短债A", "short_credit", True, 60.0,
@@ -486,6 +494,8 @@ def test_stale_rule_schedules_bounded_once_catchup_and_sends_only_late_rules(tem
 
     async def fake_fund(conn, code, **kwargs):
         fund_fetches.append(code)
+        if code == "015736" and late_is_stale and initial_state == "timeout":
+            raise TimeoutError("NAV request timed out")
         return {"cached": False}
 
     def fake_eval(fund_code, fund_name, **kwargs):
@@ -534,6 +544,8 @@ def test_stale_rule_schedules_bounded_once_catchup_and_sends_only_late_rules(tem
     assert scheduled_once[0]["data"]["target_rules_by_user"] == {1001: {r_late["id"]}}
 
     # 2. Running initial job again on same day must NOT schedule a second retry
+    if already_pushed:
+        late_is_stale = False
     asyncio.run(jobs.daily_briefing_job(ctx))
     assert len(scheduled_once) == 1
 
@@ -549,11 +561,44 @@ def test_stale_rule_schedules_bounded_once_catchup_and_sends_only_late_rules(tem
     )
     asyncio.run(jobs.daily_briefing_job(ctx_catchup))
 
+    if already_pushed:
+        assert fund_fetches == []
+        assert sent == []
+        assert get_rule(r_late["id"], conn=temp_db)["alert_baseline_score"] == 72.0
+        return
+
     assert fund_fetches == ["015736"]
     assert len(sent) == 1
     assert "晚间延迟数据补发简报" in sent[0]
     assert "015736" in sent[0]
     assert "007194" not in sent[0]
     assert get_rule(r_late["id"], conn=temp_db)["alert_baseline_score"] == 72.0
+
+
+def test_smart_trigger_uses_previous_qualification(temp_db):
+    rule = create_rule(
+        1001, "015736", "基金", "mid_long_credit", False, 75.0,
+        score=80.0, level="STRONG", risk_flag=False, qualification=QUAL_UNVERIFIED, conn=temp_db,
+    )
+    snap = _make_snap("015736", "基金", 80.0, "STRONG")
+    assert jobs.evaluate_smart_trigger(rule, snap) == "跨阈值达标"
+
+
+def test_scoring_date_and_summary_eligibility(monkeypatch):
+    async def trading(target):
+        return target.weekday() < 5
+
+    monkeypatch.setattr(market, "async_is_trading_day", trading)
+    before_release = datetime(2026, 11, 30, 9, 29, tzinfo=timezone.utc)
+    at_release = datetime(2026, 11, 30, 9, 30, tzinfo=timezone.utc)
+    assert asyncio.run(market.expected_scoring_date(before_release)) == "2026-11-27"
+    assert asyncio.run(market.expected_scoring_date(at_release)) == "2026-11-30"
+
+    for stale, qualification in ((True, QUAL_PURE_BOND), (False, QUAL_UNVERIFIED)):
+        snap = _make_snap("015736", "基金", 80.0, "STRONG", is_stale=stale, qualification=qualification)
+        text, _ = format_check_summary(1, snap)
+        assert "配置建议" not in text
+    valid = _make_snap("015736", "基金", 80.0, "STRONG")
+    assert "配置建议" in format_check_summary(1, valid)[0]
 
 

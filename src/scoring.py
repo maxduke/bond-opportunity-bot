@@ -10,6 +10,7 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 
+from .config import REPO_CACHE_MAX_AGE_DAYS
 from .presets import get_bucket_meta
 
 LEVELS: tuple[tuple[float, str, str], ...] = (
@@ -27,35 +28,34 @@ EQUITY_WARNING_PCT = 2.0
 QUAL_PURE_BOND = "pure_bond"
 QUAL_EQUITY_HYBRID = "equity_hybrid"
 QUAL_UNVERIFIED = "unverified"
+PURE_BOND_TYPES = {"债券型-长债", "债券型-中短债", "债券型-短债", "债券型-纯债", "指数型-固收"}
 
 
 def classify_fund_qualification(
     stock_pct: Optional[float],
     preset_is_pure: Optional[bool] = None,
+    *,
+    fund_type: Optional[str] = None,
 ) -> tuple[str, Optional[str]]:
-    """Classify pure-bond eligibility dynamically from latest stock disclosure and preset."""
-    if stock_pct is not None and math.isfinite(stock_pct):
-        if stock_pct > EQUITY_WARNING_PCT:
-            return (
-                QUAL_EQUITY_HYBRID,
-                f"含权提示：最新披露股票仓位 {stock_pct:.1f}%，属固收+/二级债基，不参与纯债入场提醒",
-            )
-        if preset_is_pure is False:
-            return (
-                QUAL_EQUITY_HYBRID,
-                "含权提示：预设标注为非纯债/含权基金，不参与纯债入场提醒",
-            )
-        return (QUAL_PURE_BOND, None)
-
-    if preset_is_pure is False:
+    """Use the fund's mandate and direct stock exposure for entry eligibility."""
+    if stock_pct is not None and math.isfinite(stock_pct) and stock_pct > EQUITY_WARNING_PCT:
         return (
             QUAL_EQUITY_HYBRID,
-            "含权提示：预设标注为非纯债/含权基金，不参与纯债入场提醒",
+            f"含权提示：最新披露股票仓位 {stock_pct:.1f}%，不参与纯债入场提醒",
         )
-    return (
-        QUAL_UNVERIFIED,
-        "资格待确认：暂未获取到最新股票仓位披露，暂不参与纯债入场提醒",
+
+    fund_type = (fund_type or "").strip()
+    verified_type = fund_type in PURE_BOND_TYPES or (
+        preset_is_pure is True and fund_type in ("", "债券型-混合一级")
     )
+    if preset_is_pure is False or fund_type.startswith(("FOF", "混合型", "股票型", "债券型-混合二级", "债券型-可转债")):
+        return (
+            QUAL_EQUITY_HYBRID,
+            f"资格提示：{fund_type or '该预设'}不适用纯债入场提醒",
+        )
+    if not verified_type or stock_pct is None or not math.isfinite(stock_pct):
+        return (QUAL_UNVERIFIED, "资格待确认：基金类型或最新股票仓位披露不足，暂不参与纯债入场提醒")
+    return (QUAL_PURE_BOND, None)
 
 
 def is_opportunity_eligible(
@@ -225,15 +225,15 @@ def prepare_macro_features(wide: pd.DataFrame) -> pd.DataFrame:
 
     df = wide.sort_values("date").reset_index(drop=True).copy()
     df["date"] = pd.to_datetime(df["date"])
-    df["macro_date"] = df["date"]
-    if "fdr007" in df.columns:
-        df["repo_obs_date"] = df["date"].where(df["fdr007"].notna()).ffill(limit=5)
-    else:
-        df["repo_obs_date"] = pd.NaT
-
-    for col in ("fdr007", "fr007", "tsy_y1", "tsy_y3", "tsy_y5", "tsy_y10", "tsy_y30", "mtn_y3", "mtn_y5"):
-        if col in df.columns:
-            df[col] = df[col].ffill(limit=5)
+    df["repo_obs_date"] = df["date"].where(df["fdr007"].notna()).ffill()
+    for col in ("tsy_y1", "tsy_y3", "tsy_y5", "tsy_y10", "tsy_y30", "mtn_y3", "mtn_y5"):
+        if col not in df:
+            continue
+        df[f"{col}_obs_date"] = df["date"].where(df[col].notna()).ffill(limit=5)
+        df[col] = df[col].ffill(limit=5)
+    df["fdr007"] = df["fdr007"].ffill(limit=5)
+    if "fr007" in df:
+        df["fr007"] = df["fr007"].ffill(limit=5)
 
     df["fdr007_ma20"] = df["fdr007"].rolling(20, min_periods=10).mean()
     df["term_10_1_bps"] = (df["tsy_y10"] - df["tsy_y1"]) * 100.0
@@ -281,6 +281,8 @@ def compute_scored_panel(
     )
 
     merged["bench_yield"] = merged[bt]
+    curve_dates = [f"{bt}_obs_date", "tsy_y3_obs_date", "mtn_y3_obs_date"]
+    merged["macro_date"] = merged[curve_dates].min(axis=1, skipna=False)
     merged["yield_3y_pct"] = merged[f"{bt}_pct_3y"]
     merged["yield_1y_pct"] = merged[f"{bt}_pct_1y"]
     merged["carry_bps"] = (merged["bench_yield"] - merged["fdr007_ma20"]) * 100.0
@@ -359,7 +361,7 @@ def extract_macro_overview(macro_df: pd.DataFrame) -> Optional[MacroOverview]:
     """Extract the latest ChinaBond & Repo overview from prepared macro features."""
     if macro_df is None or macro_df.empty:
         return None
-    valid = macro_df[macro_df["tsy_y10"].notna()]
+    valid = macro_df[macro_df["tsy_y10_obs_date"] == macro_df["date"]]
     if valid.empty:
         return None
     last = valid.iloc[-1]
@@ -369,23 +371,28 @@ def extract_macro_overview(macro_df: pd.DataFrame) -> Optional[MacroOverview]:
     repo_dt_str: Optional[str] = None
     if repo_dt_val is not None and not pd.isna(repo_dt_val):
         repo_dt_str = repo_dt_val.strftime("%Y-%m-%d") if hasattr(repo_dt_val, "strftime") else str(repo_dt_val)[:10]
+    repo_usable = repo_dt_str is not None and (dt_val - repo_dt_val).days <= REPO_CACHE_MAX_AGE_DAYS
+
+    def observed(value: str, *series: str) -> Optional[float]:
+        return _finite_or_none(last[value]) if all(last.get(f"{key}_obs_date") == dt_val for key in series) else None
+
     return MacroOverview(
         date=dt_str,
-        tsy_y1=_finite_or_none(last.get("tsy_y1")),
-        tsy_y1_pct3y=_finite_or_none(last.get("tsy_y1_pct_3y")),
-        tsy_y3=_finite_or_none(last.get("tsy_y3")),
-        tsy_y3_pct3y=_finite_or_none(last.get("tsy_y3_pct_3y")),
-        tsy_y5=_finite_or_none(last.get("tsy_y5")),
-        tsy_y5_pct3y=_finite_or_none(last.get("tsy_y5_pct_3y")),
-        tsy_y10=_finite_or_none(last.get("tsy_y10")),
-        tsy_y10_pct3y=_finite_or_none(last.get("tsy_y10_pct_3y")),
-        tsy_y30=_finite_or_none(last.get("tsy_y30")),
-        fdr007=_finite_or_none(last.get("fdr007")),
-        fdr007_ma20=_finite_or_none(last.get("fdr007_ma20")),
-        credit_3y_bps=_finite_or_none(last.get("credit_3y_bps")),
-        credit_3y_pct3y=_finite_or_none(last.get("credit_3y_pct_3y")),
-        credit_5y_bps=_finite_or_none(last.get("credit_5y_bps")),
-        credit_5y_pct3y=_finite_or_none(last.get("credit_5y_pct_3y")),
+        tsy_y1=observed("tsy_y1", "tsy_y1"),
+        tsy_y1_pct3y=observed("tsy_y1_pct_3y", "tsy_y1"),
+        tsy_y3=observed("tsy_y3", "tsy_y3"),
+        tsy_y3_pct3y=observed("tsy_y3_pct_3y", "tsy_y3"),
+        tsy_y5=observed("tsy_y5", "tsy_y5"),
+        tsy_y5_pct3y=observed("tsy_y5_pct_3y", "tsy_y5"),
+        tsy_y10=_finite_or_none(last["tsy_y10"]),
+        tsy_y10_pct3y=_finite_or_none(last["tsy_y10_pct_3y"]),
+        tsy_y30=observed("tsy_y30", "tsy_y30"),
+        fdr007=_finite_or_none(last.get("fdr007")) if repo_usable else None,
+        fdr007_ma20=_finite_or_none(last.get("fdr007_ma20")) if repo_usable else None,
+        credit_3y_bps=observed("credit_3y_bps", "mtn_y3", "tsy_y3"),
+        credit_3y_pct3y=observed("credit_3y_pct_3y", "mtn_y3", "tsy_y3"),
+        credit_5y_bps=observed("credit_5y_bps", "mtn_y5", "tsy_y5"),
+        credit_5y_pct3y=observed("credit_5y_pct_3y", "mtn_y5", "tsy_y5"),
         repo_date=repo_dt_str,
     )
 
@@ -400,13 +407,16 @@ def evaluate_latest_snapshot(
     preset_is_pure: Optional[bool] = None,
     expected_date: Optional[str] = None,
     prev_snapshot: Optional[dict[str, Any]] = None,
+    *,
+    fund_type: Optional[str] = None,
 ) -> BondSnapshot:
     """Evaluate the latest available trading day for a fund and return BondSnapshot."""
     panel = compute_scored_panel(bucket, nav_df, macro_df)
     if panel.empty:
         raise ValueError(f"无法计算 {fund_code} 评分：净值或中债数据为空")
 
-    scored = panel[panel["score"].notna()]
+    repo_age = (panel["date"] - panel["repo_obs_date"]).dt.days
+    scored = panel[panel["score"].notna() & (repo_age <= REPO_CACHE_MAX_AGE_DAYS)]
     if scored.empty:
         raise ValueError(
             f"{fund_code} 历史样本不足以完成评分（需至少 200 个中债样本日及 6 个净值日）"
@@ -417,20 +427,20 @@ def evaluate_latest_snapshot(
 
     nav_dt = last["date"]
     nav_date_str = nav_dt.strftime("%Y-%m-%d") if hasattr(nav_dt, "strftime") else str(nav_dt)[:10]
-    macro_dt = last.get("macro_date")
-    if macro_dt is not None and not pd.isna(macro_dt):
-        macro_date_str = macro_dt.strftime("%Y-%m-%d") if hasattr(macro_dt, "strftime") else str(macro_dt)[:10]
-    else:
-        macro_date_str = nav_date_str
-
-    qualification, equity_warning = classify_fund_qualification(stock_pct, preset_is_pure=preset_is_pure)
+    macro_date_str = last["macro_date"].strftime("%Y-%m-%d")
+    qualification, equity_warning = classify_fund_qualification(stock_pct, preset_is_pure, fund_type=fund_type)
 
     stale_list: list[str] = []
     if expected_date:
         if nav_date_str < expected_date:
             stale_list.append(f"基金净值仍停留在 {nav_date_str}（待更新至 {expected_date}）")
         if macro_date_str < expected_date:
-            stale_list.append(f"中债曲线仍停留在 {macro_date_str}（待更新至 {expected_date}）")
+            stale_list.append(f"评分所需中债曲线仍有数据停留在 {macro_date_str}（待更新至 {expected_date}）")
+    repo_dt = last["repo_obs_date"]
+    if pd.isna(repo_dt):
+        stale_list.append("缺少可用 FDR007 观测")
+    elif (pd.Timestamp(expected_date or nav_date_str) - repo_dt).days > REPO_CACHE_MAX_AGE_DAYS:
+        stale_list.append(f"FDR007 最近观测为 {repo_dt.date()}，已超过 {REPO_CACHE_MAX_AGE_DAYS} 天")
     is_stale = bool(stale_list)
 
     score_val = round(float(last["score"]), 1)

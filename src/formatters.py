@@ -92,8 +92,9 @@ def format_check_summary(
         f"📄 <b>#{rule_id} {_esc(snap.fund_name)}</b> (<code>{_esc(snap.fund_code)}</code>)",
         f"风格桶: {_esc(snap.bucket_label)} | 锚定 {_esc(snap.tenor_label)} (<code>{_fmt_num(snap.bench_yield, '.2f', '%')}</code>)",
         f"V2 评分: <b>{snap.score:.1f}/100</b>{delta_str} | {format_level_badge(snap.effective_level, snap.knife_capped)}{thresh_str}",
-        f"配置建议: {_esc(action)}",
     ]
+    if action and not snap.is_stale and snap.qualification == QUAL_PURE_BOND:
+        lines.append(f"配置建议: {_esc(action)}")
 
     if snap.is_stale:
         lines.append(f"⏳ <b>数据待更新</b>: {_esc('；'.join(snap.stale_reasons))}")
@@ -302,6 +303,8 @@ def format_daily_briefing_chunks(
     failed_items: list[tuple[dict[str, Any], str]],
     header_tag: str = "📊 <b>每日债基机会与风控简报</b>",
     max_chars: int = MAX_TELEGRAM_CHARS,
+    *,
+    opportunity_title: str = "今日达标配置窗口",
 ) -> list[str]:
     """Format priority-sorted daily briefing split safely within Telegram message length limits."""
     lines = [header_tag]
@@ -351,7 +354,7 @@ def format_daily_briefing_chunks(
     non_pure_items = [(r, s) for r, s, _ in sorted_items if s.qualification != QUAL_PURE_BOND]
 
     if opportunities:
-        lines.append("\n🎯 <b>今日达标配置窗口</b>:")
+        lines.append(f"\n🎯 <b>{opportunity_title}</b>:")
         for r, s, note in opportunities:
             tag = f" [{_esc(note)}]" if note else ""
             lines.append(

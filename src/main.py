@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from telegram import BotCommand, BotCommandScopeAllPrivateChats, MenuButtonCommands
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, filters
 
+from .bond_data import wait_for_refreshes
 from .config import ADMIN_USER_ID, BRIEFING_TIMES_STR, TELEGRAM_TOKEN, log_config, validate_config
 from .database import db_close, db_init
 from .handlers import (
@@ -75,6 +76,7 @@ async def error_handler(update: object, context) -> None:
 
 
 async def post_shutdown(application: Application) -> None:
+    await wait_for_refreshes()
     db_close()
 
 

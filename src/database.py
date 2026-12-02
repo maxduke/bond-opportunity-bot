@@ -93,6 +93,8 @@ CREATE TABLE IF NOT EXISTS bond_rules (
     alert_baseline_score REAL,
     alert_baseline_level TEXT,
     alert_baseline_risk_flag INTEGER,
+    alert_baseline_qual TEXT,
+    last_pushed_date TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(user_id, fund_code)
@@ -145,10 +147,20 @@ def _ensure_writable_db_dir(db_path: Path) -> None:
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
-    """Create all tables and indexes on an open SQLite connection."""
+    """Create all tables, indexes, and incremental migrations on an open SQLite connection."""
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA_SQL)
-    conn.commit()
+    with db_transaction(conn):
+        existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(bond_rules)")}
+        if "alert_baseline_qual" not in existing_cols:
+            conn.execute("ALTER TABLE bond_rules ADD COLUMN alert_baseline_qual TEXT")
+            conn.execute(
+                "UPDATE bond_rules SET alert_baseline_qual = "
+                "CASE WHEN is_pure_bond = 1 THEN 'pure_bond' ELSE 'equity_hybrid' END "
+                "WHERE alert_baseline_score IS NOT NULL"
+            )
+        if "last_pushed_date" not in existing_cols:
+            conn.execute("ALTER TABLE bond_rules ADD COLUMN last_pushed_date TEXT")
 
 
 def db_init(db_path: str | Path | None = None, admin_user_id: int | None = None) -> sqlite3.Connection:
@@ -329,20 +341,24 @@ def create_rule(
     risk_flag: Optional[bool] = None,
     nav_date: Optional[str] = None,
     conn: Optional[sqlite3.Connection] = None,
+    *,
+    qualification: Optional[str] = None,
+    initialize_baseline: bool = True,
 ) -> dict[str, Any]:
     """Create a bond monitoring rule and initialize both observation and alert baseline."""
     c = conn or get_db()
     now = _now_iso()
     rf_int = int(bool(risk_flag)) if risk_flag is not None else None
+    qual = qualification or ("pure_bond" if is_pure_bond else "equity_hybrid")
     with _DB_LOCK:
         cur = c.execute(
             """
             INSERT INTO bond_rules (
                 user_id, fund_code, fund_name, bucket, is_pure_bond, min_score, is_active,
                 last_score, last_level, last_risk_flag, last_nav_date,
-                alert_baseline_score, alert_baseline_level, alert_baseline_risk_flag,
+                alert_baseline_score, alert_baseline_level, alert_baseline_risk_flag, alert_baseline_qual,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 int(user_id),
@@ -355,9 +371,10 @@ def create_rule(
                 level,
                 rf_int,
                 nav_date,
-                score,
-                level,
-                rf_int,
+                score if initialize_baseline else None,
+                level if initialize_baseline else None,
+                rf_int if initialize_baseline else None,
+                qual if initialize_baseline else None,
                 now,
                 now,
             ),
@@ -412,6 +429,8 @@ def set_rule_active(
     baseline_risk_flag: Optional[bool] = None,
     nav_date: Optional[str] = None,
     conn: Optional[sqlite3.Connection] = None,
+    *,
+    baseline_qual: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     c = conn or get_db()
     now = _now_iso()
@@ -424,6 +443,7 @@ def set_rule_active(
                     is_active = 1,
                     last_score = ?, last_level = ?, last_risk_flag = ?, last_nav_date = ?,
                     alert_baseline_score = ?, alert_baseline_level = ?, alert_baseline_risk_flag = ?,
+                    alert_baseline_qual = COALESCE(?, alert_baseline_qual),
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -435,6 +455,7 @@ def set_rule_active(
                     baseline_score,
                     baseline_level,
                     rf_int,
+                    baseline_qual,
                     now,
                     int(rule_id),
                 ),
@@ -517,8 +538,11 @@ def update_rule_baseline(
     level: str,
     risk_flag: bool,
     conn: Optional[sqlite3.Connection] = None,
+    *,
+    qualification: Optional[str] = None,
+    pushed_date: Optional[str] = None,
 ) -> None:
-    """Advance scheduled briefing/alert baseline."""
+    """Advance scheduled briefing/alert baseline (including qualification & optional pushed date)."""
     c = conn or get_db()
     with _DB_LOCK:
         c.execute(
@@ -527,6 +551,8 @@ def update_rule_baseline(
                 alert_baseline_score = ?,
                 alert_baseline_level = ?,
                 alert_baseline_risk_flag = ?,
+                alert_baseline_qual = COALESCE(?, alert_baseline_qual),
+                last_pushed_date = COALESCE(?, last_pushed_date),
                 updated_at = ?
             WHERE id = ?
             """,
@@ -534,6 +560,8 @@ def update_rule_baseline(
                 float(score),
                 str(level),
                 1 if risk_flag else 0,
+                qualification,
+                pushed_date,
                 _now_iso(),
                 int(rule_id),
             ),
