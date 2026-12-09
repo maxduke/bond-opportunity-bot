@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import html
 import logging
 from typing import Any, Callable, Optional
 
@@ -102,22 +103,28 @@ async def evaluate_fund_for_rule(
     prev_snapshot: Optional[dict[str, Any]] = None,
     force_refresh: bool = False,
     expected_date: Optional[str] = None,
+    *,
+    macro_df: Optional[Any] = None,
+    overview: Optional[Any] = None,
 ) -> tuple[BondSnapshot, dict[str, Any], Any]:
     """Refresh macro/fund cache if needed and evaluate latest BondSnapshot."""
     conn = get_db()
     expected_date = expected_date or await expected_scoring_date()
     ttl = 0.0 if force_refresh else DATA_CACHE_TTL_HOURS
-    await async_ensure_macro_fresh(
-        conn, ttl_hours=ttl, force=force_refresh, required_date=expected_date
-    )
+    if macro_df is None:
+        await async_ensure_macro_fresh(
+            conn, ttl_hours=ttl, force=force_refresh, required_date=expected_date
+        )
+        wide = await asyncio.to_thread(load_yield_wide, conn)
+        macro_df = prepare_macro_features(wide)
+    if overview is None:
+        overview = extract_macro_overview(macro_df)
     await async_ensure_fund_fresh(
         conn, fund_code, ttl_hours=ttl, force=force_refresh, required_date=expected_date
     )
 
     meta = await asyncio.to_thread(load_fund_meta_row, conn, fund_code)
     nav_df = await asyncio.to_thread(load_fund_nav, conn, fund_code)
-    wide = await asyncio.to_thread(load_yield_wide, conn)
-    macro_df = prepare_macro_features(wide)
 
     preset = get_bond_preset(fund_code)
     fund_name = (meta or {}).get("name") or (preset.name if preset else fund_code)
@@ -145,7 +152,7 @@ async def evaluate_fund_for_rule(
         fund_type=(meta or {}).get("fund_type"),
     )
     is_pure = snap.qualification == QUAL_PURE_BOND
-    return snap, {"is_pure_bond": is_pure, "meta": meta or {}}, extract_macro_overview(macro_df)
+    return snap, {"is_pure_bond": is_pure, "meta": meta or {}}, overview
 
 
 def _briefing_prompt_markup(user_id: int) -> Optional[InlineKeyboardMarkup]:
@@ -185,7 +192,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "• <code>/add_w &lt;user_id&gt;</code> — 添加白名单\n"
             "• <code>/del_w &lt;user_id&gt;</code> — 移除白名单\n"
             "• <code>/list_w</code> — 查看白名单与简报状态\n"
-            "• <code>/refresh</code> — 强制刷新中债与基金缓存"
+            "• <code>/refresh</code> — 强制刷新中债曲线与回购利率缓存"
         )
     await update.message.reply_text(
         "📖 <b>命令说明</b>\n\n"
@@ -237,12 +244,15 @@ async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     mode = context.args[0].strip().lower()
     if mode not in ("on", "smart", "off"):
-        await update.message.reply_text("❌ 模式只能是 `on`、`smart` 或 `off`。")
+        await update.message.reply_text(
+            "❌ 模式只能是 <code>on</code>、<code>smart</code> 或 <code>off</code>。",
+            parse_mode=ParseMode.HTML,
+        )
         return
     set_briefing_mode(user_id, mode, conn=conn)
     desc = {
         "on": "已开启每日简报（每个交易日定时推送全部启用规则）。",
-        "smart": "已开启智能静默巡检（平时静默更新，仅在分数达标、等级升级、风险预警切换或异常时推送）。",
+        "smart": "已开启智能静默巡检（平时静默更新，仅在进入买点区、档位升级、新触发防追高提醒或异常时推送）。",
         "off": "已关闭每日简报。",
     }[mode]
     await update.message.reply_text(f"✅ {desc}")
@@ -309,6 +319,7 @@ async def add_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             nav_date=snap.nav_date,
             qualification=snap.qualification,
             initialize_baseline=not snap.is_stale,
+            risk_reasons=snap.risk_reasons,
             conn=conn,
         )
         snap_id = save_snapshot(rule["id"], user_id, snap, is_alert=False, conn=conn)
@@ -337,6 +348,9 @@ async def add_presets_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     try:
         expected_date = await expected_scoring_date()
         await async_ensure_macro_fresh(conn, ttl_hours=DATA_CACHE_TTL_HOURS, required_date=expected_date)
+        wide = await asyncio.to_thread(load_yield_wide, conn)
+        macro_df = prepare_macro_features(wide)
+        overview = extract_macro_overview(macro_df)
     except Exception as exc:
         await status_msg.edit_text(f"❌ 同步中债曲线失败: {exc}")
         return
@@ -346,7 +360,9 @@ async def add_presets_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             skipped.append(code)
             continue
         try:
-            snap, info, _ = await evaluate_fund_for_rule(code, expected_date=expected_date)
+            snap, info, _ = await evaluate_fund_for_rule(
+                code, expected_date=expected_date, macro_df=macro_df, overview=overview
+            )
             rule = create_rule(
                 user_id=user_id,
                 fund_code=code,
@@ -360,6 +376,7 @@ async def add_presets_command(update: Update, context: ContextTypes.DEFAULT_TYPE
                 nav_date=snap.nav_date,
                 qualification=snap.qualification,
                 initialize_baseline=not snap.is_stale,
+                risk_reasons=snap.risk_reasons,
                 conn=conn,
             )
             save_snapshot(rule["id"], user_id, snap, is_alert=False, conn=conn)
@@ -373,10 +390,10 @@ async def add_presets_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     ]
     if added:
         lines.append("\n<b>已导入</b>:")
-        lines.extend(f"  - {item}" for item in added)
+        lines.extend(f"  - {html.escape(item)}" for item in added)
     if failed:
         lines.append("\n<b>失败</b>:")
-        lines.extend(f"  - {item}" for item in failed)
+        lines.extend(f"  - {html.escape(item)}" for item in failed)
 
     markup = _briefing_prompt_markup(user_id)
     await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -432,7 +449,10 @@ async def check_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     rules = list_user_rules(user_id, active_only=True, conn=conn)
     if not rules:
-        await update.message.reply_text("📭 当前没有启用的监控规则。请先 `/addbond` 或 `/addpresets`。")
+        await update.message.reply_text(
+            "📭 当前没有启用的监控规则。请先 <code>/addbond</code> 或 <code>/addpresets</code>。",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     msg = await update.message.reply_text(f"⏳ 正在批量评估 {len(rules)} 只启用债基...")
@@ -441,11 +461,27 @@ async def check_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     overview = None
 
     expected_date = await expected_scoring_date()
+    try:
+        await async_ensure_macro_fresh(
+            conn, ttl_hours=DATA_CACHE_TTL_HOURS, required_date=expected_date
+        )
+        wide = await asyncio.to_thread(load_yield_wide, conn)
+        macro_df = prepare_macro_features(wide)
+        overview = extract_macro_overview(macro_df)
+    except Exception as exc:
+        await msg.edit_text(f"❌ 同步中债曲线失败: {exc}")
+        return
+
     for rule in rules:
         try:
             prev_snap = get_latest_snapshot(rule["id"], conn=conn)
             snap, _, ov = await evaluate_fund_for_rule(
-                rule["fund_code"], bucket=rule["bucket"], prev_snapshot=prev_snap, expected_date=expected_date
+                rule["fund_code"],
+                bucket=rule["bucket"],
+                prev_snapshot=prev_snap,
+                expected_date=expected_date,
+                macro_df=macro_df,
+                overview=overview,
             )
             if overview is None and ov is not None:
                 overview = ov
@@ -510,6 +546,7 @@ async def toggle_rule_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             baseline_risk_flag=snap.risk_flag,
             nav_date=snap.nav_date,
             baseline_qual=snap.qualification,
+            baseline_risk_reasons=snap.risk_reasons,
             conn=conn,
         )
         update_rule_observation(
@@ -556,8 +593,9 @@ async def threshold_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     set_rule_threshold(rule_id, score, conn=conn)
+    fund_label = html.escape(str(rule.get("fund_name") or rule["fund_code"]))
     await update.message.reply_text(
-        f"✅ 已将规则 #{rule_id} ({rule.get('fund_name') or rule['fund_code']}) 的告警阈值修改为 <b>{score:.1f}</b>。",
+        f"✅ 已将规则 #{rule_id} ({fund_label}) 的告警阈值修改为 <b>{score:.1f}</b>。",
         parse_mode=ParseMode.HTML,
     )
 
@@ -587,8 +625,9 @@ async def delete_rule_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             ]
         ]
     )
+    fund_label = html.escape(str(rule.get("fund_name") or rule["fund_code"]))
     await update.message.reply_text(
-        f"⚠️ 确认删除规则 <b>#{rule_id} {rule.get('fund_name') or rule['fund_code']}</b> 及其全部历史快照吗？",
+        f"⚠️ 确认删除规则 <b>#{rule_id} {fund_label}</b> 及其全部历史快照吗？",
         parse_mode=ParseMode.HTML,
         reply_markup=markup,
     )
@@ -608,7 +647,10 @@ async def bond_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if data == "briefing:smart":
         set_briefing_mode(user_id, "smart", conn=conn)
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text("✅ 已为你开启智能静默巡检简报 (`/briefing smart`)。")
+        await query.message.reply_text(
+            "✅ 已为你开启智能静默巡检简报 (<code>/briefing smart</code>)。",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     parts = data.split(":")
@@ -669,31 +711,36 @@ async def bond_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if rule["is_active"]:
             set_rule_active(rule_id, False, conn=conn)
         else:
-            prev_snap = get_latest_snapshot(rule_id, conn=conn)
-            snap, _, _ = await evaluate_fund_for_rule(
-                rule["fund_code"], bucket=rule["bucket"], prev_snapshot=prev_snap
-            )
-            set_rule_active(
-                rule_id,
-                True,
-                baseline_score=None if snap.is_stale else snap.score,
-                baseline_level=snap.effective_level,
-                baseline_risk_flag=snap.risk_flag,
-                nav_date=snap.nav_date,
-                baseline_qual=snap.qualification,
-                conn=conn,
-            )
-            update_rule_observation(
-                rule_id,
-                snap.score,
-                snap.effective_level,
-                snap.risk_flag,
-                snap.nav_date,
-                snap.fund_name,
-                is_pure_bond=(snap.qualification == QUAL_PURE_BOND),
-                conn=conn,
-            )
-            save_snapshot(rule_id, user_id, snap, is_alert=False, conn=conn)
+            try:
+                prev_snap = get_latest_snapshot(rule_id, conn=conn)
+                snap, _, _ = await evaluate_fund_for_rule(
+                    rule["fund_code"], bucket=rule["bucket"], prev_snapshot=prev_snap
+                )
+                set_rule_active(
+                    rule_id,
+                    True,
+                    baseline_score=None if snap.is_stale else snap.score,
+                    baseline_level=snap.effective_level,
+                    baseline_risk_flag=snap.risk_flag,
+                    nav_date=snap.nav_date,
+                    baseline_qual=snap.qualification,
+                    baseline_risk_reasons=snap.risk_reasons,
+                    conn=conn,
+                )
+                update_rule_observation(
+                    rule_id,
+                    snap.score,
+                    snap.effective_level,
+                    snap.risk_flag,
+                    snap.nav_date,
+                    snap.fund_name,
+                    is_pure_bond=(snap.qualification == QUAL_PURE_BOND),
+                    conn=conn,
+                )
+                save_snapshot(rule_id, user_id, snap, is_alert=False, conn=conn)
+            except Exception as exc:
+                await query.message.reply_text(f"❌ 恢复规则 #{rule_id} 失败: {exc}")
+                return
         rules = list_user_rules(user_id, active_only=False, conn=conn)
         latest_map = {r["id"]: get_latest_snapshot(r["id"], conn=conn) for r in rules}
         text, markup = format_rule_list_page(rules, latest_map, page=page)
@@ -709,8 +756,9 @@ async def bond_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 ]
             ]
         )
+        fund_label = html.escape(str(rule.get("fund_name") or rule["fund_code"]))
         await query.edit_message_text(
-            f"⚠️ 确认删除规则 <b>#{rule_id} {rule.get('fund_name') or rule['fund_code']}</b>？",
+            f"⚠️ 确认删除规则 <b>#{rule_id} {fund_label}</b>？",
             parse_mode=ParseMode.HTML,
             reply_markup=markup,
         )

@@ -261,3 +261,71 @@ def test_refresh_timeout_keeps_the_worker_serialized():
         assert order == ["first", "second"]
 
     asyncio.run(run())
+
+
+def test_cold_start_backfill_raises_on_upstream_failure(tmp_path, monkeypatch):
+    conn = db_init(tmp_path / "cold_start_fail.db", admin_user_id=1001)
+    try:
+        monkeypatch.setattr(bond_data, "FETCH_RETRY_DELAY_SECONDS", 0.0)
+        monkeypatch.setattr(
+            bond_data.ak,
+            "bond_china_yield",
+            lambda **_: (_ for _ in ()).throw(TimeoutError("chinabond down")),
+        )
+        with pytest.raises(TimeoutError, match="chinabond down"):
+            bond_data.ensure_macro_fresh(conn, ttl_hours=6.0, backfill_years=1)
+    finally:
+        db_close()
+
+
+def test_jbgk_retries_and_missing_fund_type_bypasses_ttl_cache(tmp_path, monkeypatch):
+    conn = db_init(tmp_path / "jbgk_retry.db", admin_user_id=1001)
+    try:
+        monkeypatch.setattr(bond_data, "FETCH_RETRY_DELAY_SECONDS", 0.0)
+        dates = [datetime(2026, 1, d + 1, 0, 0, tzinfo=SHANGHAI_TZ) for d in range(15)]
+        dw = [
+            {"x": int(dt.timestamp() * 1000), "y": round(1.0 + i * 0.001, 4), "equityReturn": 0.1, "unitMoney": ""}
+            for i, dt in enumerate(dates)
+        ]
+        ac = [[int(dt.timestamp() * 1000), round(1.0 + i * 0.001, 4)] for i, dt in enumerate(dates)]
+        pz_js = (
+            'var fS_name = "测试纯债A";'
+            'var Data_assetAllocation = {"categories": ["2026-09-30"], "series": [{"name": "股票占净比", "data": [0.0]}]};'
+            f"var Data_netWorthTrend = {json.dumps(dw)};"
+            f"var Data_ACWorthTrend = {json.dumps(ac)};"
+        )
+        jbgk_html = '<table><tr><th>基金类型</th><td>债券型-长债</td><th>业绩比较基准</th><td>中债综合指数</td></tr></table>'
+
+        jbgk_calls = 0
+
+        class RetrySess:
+            headers = {}
+
+            def get(self, url, timeout=15):
+                nonlocal jbgk_calls
+                if "pingzhongdata" in url:
+                    return SimpleNamespace(text=pz_js, ok=True, raise_for_status=lambda: None)
+                jbgk_calls += 1
+                if jbgk_calls == 1:
+                    raise TimeoutError("jbgk temporary timeout")
+                return SimpleNamespace(text=jbgk_html, ok=True, raise_for_status=lambda: None)
+
+        info1 = fetch_and_cache_fund(conn, "015736", session=RetrySess(), ttl_hours=6.0)
+        assert jbgk_calls == 2
+        assert info1["cached"] is False
+        meta1 = bond_data.load_fund_meta_row(conn, "015736")
+        assert meta1 is not None and meta1["fund_type"] == "债券型-长债"
+
+        # If fund_type is cleared in DB, TTL fast-path must NOT short-circuit
+        conn.execute("UPDATE fund_meta SET fund_type = NULL WHERE code = '015736'")
+        conn.commit()
+        info2 = fetch_and_cache_fund(conn, "015736", session=RetrySess(), ttl_hours=6.0)
+        assert info2["cached"] is False
+        meta2 = bond_data.load_fund_meta_row(conn, "015736")
+        assert meta2 is not None and meta2["fund_type"] == "债券型-长债"
+
+        # Now with fund_type populated, TTL fast-path hits cleanly
+        info3 = fetch_and_cache_fund(conn, "015736", session=RetrySess(), ttl_hours=6.0)
+        assert info3["cached"] is True
+    finally:
+        db_close()

@@ -243,6 +243,7 @@ def fetch_and_cache_bond_yields(
     chunks = _iter_date_chunks(start_dt, end_dt, max_days=360)
 
     total_upserted = 0
+    last_exc: Optional[Exception] = None
     for idx, (c_start, c_end) in enumerate(chunks):
         s_iso, e_iso = c_start.isoformat(), c_end.isoformat()
         if not refresh and not (refresh_date and s_iso <= refresh_date <= e_iso):
@@ -275,8 +276,11 @@ def fetch_and_cache_bond_yields(
             )
             total_upserted += _upsert_bond_yield_df(conn, df)
         except Exception as exc:
+            last_exc = exc
             logger.warning("bond_china_yield failed for %s..%s: %s", s_arg, e_arg, exc)
 
+    if total_upserted == 0 and last_exc is not None:
+        raise last_exc
     return total_upserted
 
 
@@ -293,6 +297,7 @@ def fetch_and_cache_repo_rates(
     today = datetime.now(SHANGHAI_TZ).date()
     end_yr = end_year or today.year
     total_upserted = 0
+    last_exc: Optional[Exception] = None
 
     for idx, yr in enumerate(range(start_year, end_yr + 1)):
         c_start = date(yr, 1, 1)
@@ -327,8 +332,11 @@ def fetch_and_cache_repo_rates(
             )
             total_upserted += _upsert_repo_df(conn, df)
         except Exception as exc:
+            last_exc = exc
             logger.warning("repo_rate_hist failed for %s..%s: %s", s_arg, e_arg, exc)
 
+    if total_upserted == 0 and last_exc is not None:
+        raise last_exc
     return total_upserted
 
 
@@ -390,10 +398,14 @@ def ensure_macro_fresh(
             conn, start_str=start_dt.strftime("%Y%m%d"), refresh=force,
             refresh_date=required_date if required_date and (curve_date or "") < required_date else None,
         )
-        repo_rows = fetch_and_cache_repo_rates(
-            conn, start_year=start_dt.year, refresh=force,
-            refresh_date=required_date if required_date and (repo_date or "") < required_date else None,
-        )
+        try:
+            repo_rows = fetch_and_cache_repo_rates(
+                conn, start_year=start_dt.year, refresh=force,
+                refresh_date=required_date if required_date and (repo_date or "") < required_date else None,
+            )
+        except Exception as exc:
+            repo_failure = exc
+            repo_rows = 0
     else:
         tail_start = today - timedelta(days=30)
         s_arg, e_arg = tail_start.strftime("%Y%m%d"), today.strftime("%Y%m%d")
@@ -639,7 +651,8 @@ def fetch_and_cache_fund(
                 "SELECT COUNT(*) AS n, MAX(date) AS max_dt, MIN(date) AS min_dt FROM fund_nav WHERE code = ?",
                 (code,),
             ).fetchone()
-        if meta_row is not None and nav_row is not None and int(nav_row["n"] or 0) > 10:
+        has_fund_type = bool(meta_row is not None and str(meta_row["fund_type"] or "").strip())
+        if meta_row is not None and nav_row is not None and int(nav_row["n"] or 0) > 10 and has_fund_type:
             needs_date_catchup = bool(required_date and (not nav_row["max_dt"] or nav_row["max_dt"] < required_date))
             if not needs_date_catchup:
                 if ttl_hours is not None:
@@ -686,9 +699,17 @@ def fetch_and_cache_fund(
 
     fund_type, benchmark_text = None, None
     try:
-        r_jbgk = sess.get(f"https://fundf10.eastmoney.com/jbgk_{code}.html", timeout=req_timeout)
-        if r_jbgk.ok:
-            fund_type, benchmark_text = _parse_jbgk_meta(r_jbgk.text)
+        def _fetch_jbgk() -> str:
+            r_jbgk = sess.get(f"https://fundf10.eastmoney.com/jbgk_{code}.html", timeout=req_timeout)
+            r_jbgk.raise_for_status()
+            return r_jbgk.text
+
+        jbgk_html = _call_with_retries(
+            _fetch_jbgk,
+            f"eastmoney_jbgk({code})",
+            attempts=min(2, FETCH_RETRY_ATTEMPTS),
+        )
+        fund_type, benchmark_text = _parse_jbgk_meta(jbgk_html)
     except Exception as exc:
         logger.warning("Failed fetching jbgk for %s: %s", code, exc)
 

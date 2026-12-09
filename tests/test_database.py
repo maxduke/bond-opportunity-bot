@@ -144,7 +144,11 @@ def test_whitelist_briefing_and_rule_baseline_isolation(tmp_path):
 
 def test_rule_baseline_migrates_existing_database(tmp_path):
     path = tmp_path / "before_qualification.db"
-    old_schema = SCHEMA_SQL.replace("    alert_baseline_qual TEXT,\n", "").replace("    last_pushed_date TEXT,\n", "")
+    old_schema = (
+        SCHEMA_SQL.replace("    alert_baseline_qual TEXT,\n", "")
+        .replace("    last_pushed_date TEXT,\n", "")
+        .replace("    alert_baseline_risk_reasons TEXT,\n", "")
+    )
     with sqlite3.connect(path) as conn:
         conn.executescript(old_schema)
         conn.execute(
@@ -162,10 +166,15 @@ def test_rule_baseline_migrates_existing_database(tmp_path):
         assert rule["alert_baseline_score"] == 80.0
         assert rule["alert_baseline_qual"] == "equity_hybrid"
         assert rule["last_pushed_date"] is None
-        update_rule_baseline(1, 80.0, "STRONG", False, conn=upgraded, qualification="pure_bond", pushed_date="2026-12-02")
+        assert rule["alert_baseline_risk_reasons"] is None
+        update_rule_baseline(
+            1, 80.0, "STRONG", True, conn=upgraded, qualification="pure_bond",
+            pushed_date="2026-12-02", risk_reasons=["低估负Carry追高"],
+        )
         init_schema(upgraded)
         rule = get_rule(1, conn=upgraded)
         assert rule["alert_baseline_qual"] == "pure_bond"
         assert rule["last_pushed_date"] == "2026-12-02"
+        assert rule["alert_baseline_risk_reasons"] == "低估负Carry追高"
     finally:
         db_close()
