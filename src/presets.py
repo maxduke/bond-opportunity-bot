@@ -14,6 +14,7 @@ class BucketMeta:
     label: str
     bench_tenor: str
     tenor_label: str
+    short_label: str
 
 
 @dataclass(frozen=True)
@@ -33,24 +34,28 @@ BUCKETS: dict[str, BucketMeta] = {
         label="短债 / 中短信用",
         bench_tenor="tsy_y1",
         tenor_label="1Y国债",
+        short_label="短债",
     ),
     "rate_1_3y": BucketMeta(
         bucket="rate_1_3y",
         label="1-3年政金/利率",
         bench_tenor="tsy_y3",
         tenor_label="3Y国债",
+        short_label="1-3Y利率",
     ),
     "mid_long_credit": BucketMeta(
         bucket="mid_long_credit",
         label="中长纯债 / 信用",
         bench_tenor="tsy_y5",
         tenor_label="5Y国债",
+        short_label="中长债",
     ),
     "rate_long": BucketMeta(
         bucket="rate_long",
         label="长久期利率债",
         bench_tenor="tsy_y10",
         tenor_label="10Y国债",
+        short_label="长利率债",
     ),
 }
 

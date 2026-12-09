@@ -61,8 +61,6 @@ def evaluate_smart_trigger(rule: dict[str, Any], snap: BondSnapshot) -> Optional
             return "触发风险预警" if snap.risk_flag else None
         if not bool(base_risk) and snap.risk_flag:
             return "进入风险预警"
-        if bool(base_risk) and not snap.risk_flag:
-            return "风险预警解除"
         return None
 
     min_score = float(rule["min_score"])
@@ -103,10 +101,33 @@ def evaluate_smart_trigger(rule: dict[str, Any], snap: BondSnapshot) -> Optional
     else:
         if not bool(base_risk) and snap.risk_flag:
             reasons.append("进入风险预警")
-        elif bool(base_risk) and not snap.risk_flag:
-            reasons.append("风险预警解除")
 
     return "、".join(reasons) if reasons else None
+
+
+def _within_risk_hysteresis(snap: BondSnapshot) -> bool:
+    """Keep baseline risk sticky inside a small buffer zone to avoid day-to-day flapping."""
+    overheat_buf = (
+        snap.yield_vs_ma60_bps is not None
+        and snap.yield_vs_ma60_bps <= -9.0
+        and snap.nav_rsi14 is not None
+        and snap.nav_rsi14 >= 65.0
+    )
+    neg_carry_buf = (
+        snap.yield_3y_pct is not None
+        and snap.yield_3y_pct <= 0.15
+        and snap.carry_bps is not None
+        and snap.carry_bps <= 5.0
+        and snap.yield_vs_ma60_bps is not None
+        and snap.yield_vs_ma60_bps <= -5.0
+    )
+    tight_cs_buf = (
+        snap.credit_3y_bps is not None
+        and snap.credit_3y_bps <= 27.0
+        and snap.yield_1y_pct is not None
+        and snap.yield_1y_pct <= 0.23
+    )
+    return overheat_buf or neg_carry_buf or tight_cs_buf
 
 
 def _retryable_fetch_error(error: Exception) -> bool:
@@ -286,13 +307,20 @@ async def _run_briefing(context: ContextTypes.DEFAULT_TYPE) -> None:
                     is_pure_bond=(snap.qualification == QUAL_PURE_BOND),
                     conn=conn,
                 )
-                save_snapshot(
-                    fresh_rule["id"],
-                    uid,
-                    snap,
-                    is_alert=(mode == "smart" and trigger_note is not None),
-                    conn=conn,
+                should_save_snap = not (
+                    snap.is_stale
+                    and prev_snap is not None
+                    and prev_snap.get("nav_date") == snap.nav_date
+                    and prev_snap.get("macro_date") == snap.macro_date
                 )
+                if should_save_snap:
+                    save_snapshot(
+                        fresh_rule["id"],
+                        uid,
+                        snap,
+                        is_alert=(mode == "smart" and trigger_note is not None),
+                        conn=conn,
+                    )
                 evaluated_items.append((fresh_rule, snap, trigger_note))
             except Exception as exc:
                 failed_items.append((fresh_rule, str(exc)))
@@ -307,16 +335,16 @@ async def _run_briefing(context: ContextTypes.DEFAULT_TYPE) -> None:
                 mode == "smart" and smart_triggered
             )
             tag = (
-                "🔔 <b>智能巡检补查触发通知</b>"
+                "🔔 <b>债基智能补查提醒</b>"
                 if mode == "smart"
                 else "🔄 <b>晚间延迟数据补发简报</b>"
             )
         else:
             should_send = (mode == "on") or (mode == "smart" and smart_triggered)
             tag = (
-                "🔔 <b>智能巡检触发通知</b>"
+                "🔔 <b>债基智能提醒</b>"
                 if mode == "smart"
-                else "📊 <b>每日债基机会与风控简报</b>"
+                else "📊 <b>每日债基机会简报</b>"
             )
 
         if should_send:
@@ -351,9 +379,18 @@ def _advance_baselines(
     pushed_date: Optional[str] = None,
 ) -> None:
     for rule, snap, _ in items:
-        if snap.is_stale or not (get_rule(rule["id"], conn=conn) or {}).get("is_active"):
+        cur = get_rule(rule["id"], conn=conn)
+        if snap.is_stale or not (cur or {}).get("is_active"):
             continue
+        effective_risk_flag = snap.risk_flag or (
+            bool(cur.get("alert_baseline_risk_flag")) and _within_risk_hysteresis(snap)
+        )
         update_rule_baseline(
-            rule["id"], snap.score, snap.effective_level, snap.risk_flag,
-            qualification=snap.qualification, pushed_date=pushed_date, conn=conn,
+            rule["id"],
+            snap.score,
+            snap.effective_level,
+            effective_risk_flag,
+            qualification=snap.qualification,
+            pushed_date=pushed_date,
+            conn=conn,
         )

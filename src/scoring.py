@@ -430,17 +430,33 @@ def evaluate_latest_snapshot(
     macro_date_str = last["macro_date"].strftime("%Y-%m-%d")
     qualification, equity_warning = classify_fund_qualification(stock_pct, preset_is_pure, fund_type=fund_type)
 
+    curve_cols = [f"{bmeta.bench_tenor}_obs_date", "tsy_y3_obs_date", "mtn_y3_obs_date"]
+    avail_curve_dates = macro_df[curve_cols].min(axis=1, skipna=False).dropna()
+    avail_macro_date_str = (
+        avail_curve_dates.max().strftime("%Y-%m-%d")
+        if not avail_curve_dates.empty
+        else macro_date_str
+    )
+    avail_repo_dates = macro_df["repo_obs_date"].dropna()
+    avail_repo_dt = avail_repo_dates.max() if not avail_repo_dates.empty else pd.NaT
+
     stale_list: list[str] = []
     if expected_date:
         if nav_date_str < expected_date:
             stale_list.append(f"基金净值仍停留在 {nav_date_str}（待更新至 {expected_date}）")
-        if macro_date_str < expected_date:
-            stale_list.append(f"评分所需中债曲线仍有数据停留在 {macro_date_str}（待更新至 {expected_date}）")
-    repo_dt = last["repo_obs_date"]
-    if pd.isna(repo_dt):
-        stale_list.append("缺少可用 FDR007 观测")
-    elif (pd.Timestamp(expected_date or nav_date_str) - repo_dt).days > REPO_CACHE_MAX_AGE_DAYS:
-        stale_list.append(f"FDR007 最近观测为 {repo_dt.date()}，已超过 {REPO_CACHE_MAX_AGE_DAYS} 天")
+        if avail_macro_date_str < expected_date:
+            stale_list.append(f"中债收益率曲线仍停留在 {avail_macro_date_str}（待更新至 {expected_date}）")
+        elif macro_date_str < nav_date_str:
+            stale_list.append(f"对应交易日中债曲线停留在 {macro_date_str}（滞后于净值日 {nav_date_str}）")
+    effective_repo_dt = (
+        avail_repo_dt if (expected_date and nav_date_str < expected_date) else last["repo_obs_date"]
+    )
+    if pd.isna(effective_repo_dt):
+        stale_list.append("缺少可用资金利率(FDR007)数据")
+    elif (pd.Timestamp(expected_date or nav_date_str) - effective_repo_dt).days > REPO_CACHE_MAX_AGE_DAYS:
+        stale_list.append(
+            f"资金利率(FDR007)最近观测为 {effective_repo_dt.date()}，已超过 {REPO_CACHE_MAX_AGE_DAYS} 天"
+        )
     is_stale = bool(stale_list)
 
     score_val = round(float(last["score"]), 1)
@@ -454,7 +470,19 @@ def evaluate_latest_snapshot(
     prev_score = None
     score_delta = None
     factor_deltas = None
-    if prev_snapshot:
+    cur_factors = (
+        ("yield_3y_score", y3_s),
+        ("yield_1y_score", y1_s),
+        ("carry_score", carry_s),
+        ("credit_spread_score", cs_s),
+        ("yield_ma60_score", ma60_s),
+        ("stabilization_score", stab_s),
+    )
+    prev_nav_dt = prev_snapshot.get("nav_date") if prev_snapshot else None
+    use_prev_snapshot = bool(
+        prev_snapshot and (prev_nav_dt is None or str(prev_nav_dt) != nav_date_str)
+    )
+    if use_prev_snapshot and prev_snapshot is not None:
         breakdown = prev_snapshot.get("breakdown_json")
         if isinstance(breakdown, str):
             try:
@@ -467,17 +495,21 @@ def evaluate_latest_snapshot(
             score_delta = round(score_val - prev_score, 1)
         if isinstance(breakdown, dict):
             factor_deltas = {}
-            for key, cur_val in (
-                ("yield_3y_score", y3_s),
-                ("yield_1y_score", y1_s),
-                ("carry_score", carry_s),
-                ("credit_spread_score", cs_s),
-                ("yield_ma60_score", ma60_s),
-                ("stabilization_score", stab_s),
-            ):
+            for key, cur_val in cur_factors:
                 old_val = _finite_or_none(breakdown.get(key))
                 if old_val is not None:
                     factor_deltas[key] = round(cur_val - old_val, 1)
+    elif len(scored) >= 2:
+        prev_row = scored.iloc[-2]
+        raw_prev = _finite_or_none(prev_row.get("score"))
+        if raw_prev is not None:
+            prev_score = round(raw_prev, 1)
+            score_delta = round(score_val - prev_score, 1)
+            factor_deltas = {}
+            for key, cur_val in cur_factors:
+                old_val = _finite_or_none(prev_row.get(key))
+                if old_val is not None:
+                    factor_deltas[key] = round(cur_val - round(old_val, 1), 1)
 
     return BondSnapshot(
         fund_code=str(fund_code).strip(),

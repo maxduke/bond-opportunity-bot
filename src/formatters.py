@@ -46,11 +46,48 @@ def _fmt_delta(delta: Optional[float], fmt: str = "+.1f") -> str:
     return f" ({delta:{fmt}})"
 
 
+def _bps_to_pct(bps: Optional[float], signed: bool = False) -> str:
+    if bps is None:
+        return "-"
+    pct = bps / 100.0
+    return f"{pct:+.2f}%" if signed else f"{pct:.2f}%"
+
+
+def _human_risk_reason(reason: str) -> str:
+    mapping = {
+        "利率急下过热": "短期涨得太急（谨防回调）",
+        "低估负Carry追高": "利率偏低且倒挂（追高易回撤）",
+        "信用利差极度压缩": "信用债性价比偏低（利差过窄）",
+    }
+    return mapping.get(reason, reason)
+
+
+def _human_trigger_note(note: Optional[str]) -> str:
+    if not note:
+        return ""
+    parts: list[str] = []
+    for seg in note.split("、"):
+        if seg == "进入风险预警":
+            parts.append("新进防追高提醒")
+        elif seg == "触发风险预警":
+            parts.append("防追高提醒")
+        elif seg == "跨阈值达标":
+            parts.append("新达可买线")
+        elif seg == "首次达标":
+            parts.append("首次达可买线")
+        elif seg.startswith("等级升至 "):
+            lvl = seg.split(" ", 1)[1]
+            parts.append(f"升至{OPPORTUNITY_LEVEL_LABELS.get(lvl, lvl)}")
+        else:
+            parts.append(seg)
+    return "、".join(parts)
+
+
 def format_level_badge(level: str, knife_capped: bool = False) -> str:
     emoji = level_emoji(level)
     label = OPPORTUNITY_LEVEL_LABELS.get(level, level)
     suffix = " [防接飞刀封顶]" if knife_capped else ""
-    return f"{emoji} <b>{level} ({_esc(label)})</b>{suffix}"
+    return f"{emoji} <b>{_esc(label)}</b>{suffix}"
 
 
 def format_macro_overview(overview: Optional[MacroOverview]) -> str:
@@ -64,15 +101,15 @@ def format_macro_overview(overview: Optional[MacroOverview]) -> str:
         else ""
     )
     lines = [
-        f"🏦 <b>中债利率与利差全景</b> ({_esc(overview.date)})",
-        f"• 1Y 国债: <code>{_fmt_num(overview.tsy_y1, '.2f', '%')}</code> (3Y分位 {_fmt_pct01(overview.tsy_y1_pct3y)})",
-        f"• 3Y 国债: <code>{_fmt_num(overview.tsy_y3, '.2f', '%')}</code> (3Y分位 {_fmt_pct01(overview.tsy_y3_pct3y)})",
-        f"• 5Y 国债: <code>{_fmt_num(overview.tsy_y5, '.2f', '%')}</code> (3Y分位 {_fmt_pct01(overview.tsy_y5_pct3y)})",
-        f"• 10Y 国债: <code>{_fmt_num(overview.tsy_y10, '.2f', '%')}</code> (3Y分位 {_fmt_pct01(overview.tsy_y10_pct3y)})",
-        f"• 30Y 国债: <code>{_fmt_num(overview.tsy_y30, '.2f', '%')}</code>",
-        f"• 资金面 FDR007: <code>{_fmt_num(overview.fdr007, '.2f', '%')}</code> (20日均 {_fmt_num(overview.fdr007_ma20, '.2f', '%')}){repo_lag}",
-        f"• AAA 3Y信用利差: <code>{_fmt_num(overview.credit_3y_bps, '.0f', ' bps')}</code> (3Y分位 {_fmt_pct01(overview.credit_3y_pct3y)})",
-        f"• AAA 5Y信用利差: <code>{_fmt_num(overview.credit_5y_bps, '.0f', ' bps')}</code> (3Y分位 {_fmt_pct01(overview.credit_5y_pct3y)})",
+        f"🏦 <b>债市水温全景（中债曲线）</b> ({_esc(overview.date)})",
+        f"• 1年国债: <code>{_fmt_num(overview.tsy_y1, '.2f', '%')}</code> (近3年 {_fmt_pct01(overview.tsy_y1_pct3y)} 分位)",
+        f"• 3年国债: <code>{_fmt_num(overview.tsy_y3, '.2f', '%')}</code> (近3年 {_fmt_pct01(overview.tsy_y3_pct3y)} 分位)",
+        f"• 5年国债: <code>{_fmt_num(overview.tsy_y5, '.2f', '%')}</code> (近3年 {_fmt_pct01(overview.tsy_y5_pct3y)} 分位)",
+        f"• 10年国债: <code>{_fmt_num(overview.tsy_y10, '.2f', '%')}</code> (近3年 {_fmt_pct01(overview.tsy_y10_pct3y)} 分位)",
+        f"• 30年国债: <code>{_fmt_num(overview.tsy_y30, '.2f', '%')}</code>",
+        f"• 资金成本(FDR007): <code>{_fmt_num(overview.fdr007, '.2f', '%')}</code> (近20日均 {_fmt_num(overview.fdr007_ma20, '.2f', '%')}){repo_lag}",
+        f"• AAA 3年信用利差: <code>{_bps_to_pct(overview.credit_3y_bps)}</code> (近3年 {_fmt_pct01(overview.credit_3y_pct3y)} 分位)",
+        f"• AAA 5年信用利差: <code>{_bps_to_pct(overview.credit_5y_bps)}</code> (近3年 {_fmt_pct01(overview.credit_5y_pct3y)} 分位)",
     ]
     return "\n".join(lines)
 
@@ -85,13 +122,13 @@ def format_check_summary(
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Render concise summary card with inline detail and re-check buttons."""
     action = OPPORTUNITY_LEVEL_ACTIONS.get(snap.effective_level, "")
-    delta_str = _fmt_delta(snap.score_delta)
-    thresh_str = f" | 阈值 {min_score:.0f}" if min_score is not None else ""
+    delta_str = "" if snap.is_stale else _fmt_delta(snap.score_delta)
+    thresh_str = f" | 提醒线 {min_score:.0f}分" if min_score is not None else ""
 
     lines = [
         f"📄 <b>#{rule_id} {_esc(snap.fund_name)}</b> (<code>{_esc(snap.fund_code)}</code>)",
-        f"风格桶: {_esc(snap.bucket_label)} | 锚定 {_esc(snap.tenor_label)} (<code>{_fmt_num(snap.bench_yield, '.2f', '%')}</code>)",
-        f"V2 评分: <b>{snap.score:.1f}/100</b>{delta_str} | {format_level_badge(snap.effective_level, snap.knife_capped)}{thresh_str}",
+        f"类型: {_esc(snap.bucket_label)} | 参考 {_esc(snap.tenor_label)} (<code>{_fmt_num(snap.bench_yield, '.2f', '%')}</code>)",
+        f"配置评分: <b>{snap.score:.1f}/100</b>{delta_str} | {format_level_badge(snap.effective_level, snap.knife_capped)}{thresh_str}",
     ]
     if action and not snap.is_stale and snap.qualification == QUAL_PURE_BOND:
         lines.append(f"配置建议: {_esc(action)}")
@@ -99,25 +136,27 @@ def format_check_summary(
     if snap.is_stale:
         lines.append(f"⏳ <b>数据待更新</b>: {_esc('；'.join(snap.stale_reasons))}")
     if snap.knife_capped:
+        raw_lbl = OPPORTUNITY_LEVEL_LABELS.get(snap.raw_level, snap.raw_level)
         lines.append(
-            f"🛡 <b>防接飞刀保护</b>: 原始等级 {snap.raw_level} 已封顶为 MODERATE"
-            f"（20日利率变化 {_fmt_num(snap.yield_chg20_bps, '+.0f', 'bps')}，5日净值 {_fmt_num(snap.nav_ret5_bps, '+.0f', 'bps')}）"
+            f"🛡 <b>防接飞刀保护</b>: 原评级「{_esc(raw_lbl)}」已限制为「可分批买」"
+            f"（近1月利率变化 {_bps_to_pct(snap.yield_chg20_bps, signed=True)}，近5日净值 {_bps_to_pct(snap.nav_ret5_bps, signed=True)}）"
         )
     if snap.risk_flag:
-        lines.append(f"🚨 <b>战术风险预警</b>: {_esc('、'.join(snap.risk_reasons))}")
+        human_reasons = "、".join(_human_risk_reason(r) for r in snap.risk_reasons)
+        lines.append(f"🚨 <b>防追高提醒</b>: {_esc(human_reasons)}")
     if snap.equity_warning:
         lines.append(f"⚠️ {_esc(snap.equity_warning)}")
 
     lines.append(
-        f"分项: 利率估值 <b>{snap.yield_3y_score + snap.yield_1y_score:.1f}</b>/40 | "
-        f"安全垫 <b>{snap.carry_score + snap.credit_spread_score:.1f}</b>/35 | "
-        f"均值回归 <b>{snap.yield_ma60_score:.1f}</b>/15 | "
-        f"企稳 <b>{snap.stabilization_score:.1f}</b>/10"
+        f"分项: 利率高低 <b>{snap.yield_3y_score + snap.yield_1y_score:.1f}</b>/40 | "
+        f"票息安全垫 <b>{snap.carry_score + snap.credit_spread_score:.1f}</b>/35 | "
+        f"短期偏离 <b>{snap.yield_ma60_score:.1f}</b>/15 | "
+        f"净值企稳 <b>{snap.stabilization_score:.1f}</b>/10"
     )
     lines.append(
-        f"关键指标: Carry <code>{_fmt_num(snap.carry_bps, '+.0f', 'bps')}</code> | "
-        f"AAA信用利差 <code>{_fmt_num(snap.credit_3y_bps, '.0f', 'bps')}</code> | "
-        f"5日净值 <code>{_fmt_num(snap.nav_ret5_bps, '+.0f', 'bps')}</code>"
+        f"参考指标: 息差 <code>{_bps_to_pct(snap.carry_bps, signed=True)}</code> | "
+        f"信用利差 <code>{_bps_to_pct(snap.credit_3y_bps)}</code> | "
+        f"近5日涨跌 <code>{_bps_to_pct(snap.nav_ret5_bps, signed=True)}</code>"
     )
     lines.append(f"数据日期: 净值 <code>{_esc(snap.nav_date)}</code> | 中债 <code>{_esc(snap.macro_date)}</code>")
 
@@ -159,28 +198,29 @@ def format_snapshot_detail(snapshot_row: dict[str, Any]) -> str:
         f"总分: <b>{score:.1f}/100</b>{_fmt_delta(data.get('score_delta'))} | {format_level_badge(eff_level, knife_capped)}",
     ]
     if knife_capped:
-        lines.append(f"• 原始等级: {raw_level}（因利率急升或净值连跌触发防接飞刀封顶）")
+        lines.append(f"• 原评级: {_esc(OPPORTUNITY_LEVEL_LABELS.get(raw_level, raw_level))}（因利率急升或净值连跌触发防接飞刀封顶）")
     if risk_reasons:
-        lines.append(f"• 🚨 战术风险预警: {_esc('、'.join(risk_reasons))}")
+        human_reasons = "、".join(_human_risk_reason(r) for r in risk_reasons)
+        lines.append(f"• 🚨 防追高提醒: {_esc(human_reasons)}")
     if data.get("equity_warning"):
         lines.append(f"• ⚠️ {_esc(data['equity_warning'])}")
 
     lines.extend(
         [
             "",
-            "<b>一、利率估值 (40 分)</b>",
-            f"• 3Y 国债分位: <b>{y3_s:.1f}</b>/25{_d('yield_3y_score')} （当前 {_fmt_num(data.get('bench_yield'), '.2f', '%')}，3Y分位 {_fmt_pct01(data.get('yield_3y_pct'))}）",
-            f"• 1Y 国债分位: <b>{y1_s:.1f}</b>/15{_d('yield_1y_score')} （1Y分位 {_fmt_pct01(data.get('yield_1y_pct'))}）",
+            "<b>一、利率高低（越划算分越高，满分 40）</b>",
+            f"• 3年历史分位: <b>{y3_s:.1f}</b>/25{_d('yield_3y_score')} （当前参考利率 {_fmt_num(data.get('bench_yield'), '.2f', '%')}，高于近3年 {_fmt_pct01(data.get('yield_3y_pct'))} 的时间）",
+            f"• 1年历史分位: <b>{y1_s:.1f}</b>/15{_d('yield_1y_score')} （高于近1年 {_fmt_pct01(data.get('yield_1y_pct'))} 的时间）",
             "",
-            "<b>二、票息与信用安全垫 (35 分)</b>",
-            f"• Carry 利差: <b>{carry_s:.1f}</b>/20{_d('carry_score')} （基准 - FDR007_MA20 = {_fmt_num(data.get('carry_bps'), '+.0f', ' bps')}，MA20={_fmt_num(data.get('fdr007_ma20'), '.2f', '%')}）",
-            f"• AAA 信用利差: <b>{cs_s:.1f}</b>/15{_d('credit_spread_score')} （MTN_AAA_3Y - 国债3Y = {_fmt_num(data.get('credit_3y_bps'), '.0f', ' bps')}）",
+            "<b>二、票息安全垫（息差与信用利差，满分 35）</b>",
+            f"• 息差空间: <b>{carry_s:.1f}</b>/20{_d('carry_score')} （基准利率 - 资金成本 = {_bps_to_pct(data.get('carry_bps'), signed=True)}，资金均值={_fmt_num(data.get('fdr007_ma20'), '.2f', '%')}）",
+            f"• AAA 信用利差: <b>{cs_s:.1f}</b>/15{_d('credit_spread_score')} （AAA信用债 - 国债 = {_bps_to_pct(data.get('credit_3y_bps'))}）",
             "",
-            "<b>三、利率均值回归 (15 分)</b>",
-            f"• 偏离 MA60: <b>{ma60_s:.1f}</b>/15{_d('yield_ma60_score')} （Yield - MA60 = {_fmt_num(data.get('yield_vs_ma60_bps'), '+.1f', ' bps')}）",
+            "<b>三、短期偏离（相比近3月均值，满分 15）</b>",
+            f"• 偏离近60日均线: <b>{ma60_s:.1f}</b>/15{_d('yield_ma60_score')} （当前偏离 {_bps_to_pct(data.get('yield_vs_ma60_bps'), signed=True)}）",
             "",
-            "<b>四、企稳防接飞刀 (10 分)</b>",
-            f"• 5日复权净值企稳: <b>{stab_s:.1f}</b>/10{_d('stabilization_score')} （5日回报 {_fmt_num(data.get('nav_ret5_bps'), '+.0f', ' bps')}，RSI14={_fmt_num(data.get('nav_rsi14'), '.1f')}）",
+            "<b>四、净值企稳（防接飞刀，满分 10）</b>",
+            f"• 近5日复权涨跌: <b>{stab_s:.1f}</b>/10{_d('stabilization_score')} （5日涨跌 {_bps_to_pct(data.get('nav_ret5_bps'), signed=True)}，RSI14={_fmt_num(data.get('nav_rsi14'), '.1f')}）",
             "",
             f"单位净值: <code>{_fmt_num(data.get('unit_nav'), '.4f')}</code> | 复权累计因子: <code>{_fmt_num(data.get('reinv_nav'), '.4f')}</code>",
             f"净值日期: <code>{_esc(data.get('nav_date'))}</code> | 中债日期: <code>{_esc(data.get('macro_date'))}</code>",
@@ -217,16 +257,17 @@ def format_rule_list_page(
         status_icon = "✅" if r["is_active"] else "⏸"
         score_str = f"{float(r['last_score']):.1f}" if r["last_score"] is not None else "-"
         lvl = r["last_level"] or "-"
+        lvl_label = OPPORTUNITY_LEVEL_LABELS.get(lvl, lvl) if lvl != "-" else "-"
         lvl_emoji = level_emoji(lvl) if lvl != "-" else "▫️"
-        risk_tag = " 🚨预警" if r.get("last_risk_flag") else ""
-        pure_tag = "" if r.get("is_pure_bond", 1) else " [含权/待确认]"
+        risk_tag = " 🚨防追高" if r.get("last_risk_flag") else ""
+        pure_tag = "" if r.get("is_pure_bond", 1) else " [非纯债/待确认]"
         dt_str = r.get("last_nav_date") or "-"
 
         lines.append(
             f"{status_icon} <b>#{rid} {_esc(r.get('fund_name') or r['fund_code'])}</b> "
             f"(<code>{_esc(r['fund_code'])}</code>){pure_tag}\n"
-            f"   桶: {_esc(bmeta.label)} | 阈值: {float(r['min_score']):.0f} | "
-            f"最新: <b>{score_str}</b> {lvl_emoji}{_esc(lvl)}{risk_tag} ({_esc(dt_str)})"
+            f"   [{_esc(bmeta.short_label)}] | 提醒线: {float(r['min_score']):.0f}分 | "
+            f"最新: <b>{score_str}</b> {lvl_emoji}{_esc(lvl_label)}{risk_tag} ({_esc(dt_str)})"
         )
 
         row_btns = [
@@ -301,33 +342,12 @@ def format_daily_briefing_chunks(
     overview: Optional[MacroOverview],
     evaluated_items: list[tuple[dict[str, Any], BondSnapshot, Optional[str]]],
     failed_items: list[tuple[dict[str, Any], str]],
-    header_tag: str = "📊 <b>每日债基机会与风控简报</b>",
+    header_tag: str = "📊 <b>每日债基机会简报</b>",
     max_chars: int = MAX_TELEGRAM_CHARS,
     *,
     opportunity_title: str = "今日达标配置窗口",
 ) -> list[str]:
     """Format priority-sorted daily briefing split safely within Telegram message length limits."""
-    lines = [header_tag]
-
-    if overview is not None:
-        repo_lag = (
-            f" [缓存:{_esc(overview.repo_date)}]"
-            if overview.repo_date and overview.repo_date < overview.date
-            else ""
-        )
-        lines.append(
-            f"🏦 中债 ({_esc(overview.date)}): "
-            f"1Y <code>{_fmt_num(overview.tsy_y1, '.2f', '%')}</code> | "
-            f"3Y <code>{_fmt_num(overview.tsy_y3, '.2f', '%')}</code> | "
-            f"5Y <code>{_fmt_num(overview.tsy_y5, '.2f', '%')}</code> | "
-            f"10Y <code>{_fmt_num(overview.tsy_y10, '.2f', '%')}</code>"
-        )
-        lines.append(
-            f"💧 FDR007_MA20 <code>{_fmt_num(overview.fdr007_ma20, '.2f', '%')}</code>{repo_lag} | "
-            f"AAA3Y信用利差 <code>{_fmt_num(overview.credit_3y_bps, '.0f', 'bps')}</code> "
-            f"(3Y分位 {_fmt_pct01(overview.credit_3y_pct3y)})"
-        )
-
     sorted_items = sorted(
         evaluated_items,
         key=lambda item: (
@@ -353,34 +373,91 @@ def format_daily_briefing_chunks(
     fresh_risks = [(r, s, note) for r, s, note in sorted_items if s.risk_flag and not s.is_stale]
     non_pure_items = [(r, s) for r, s, _ in sorted_items if s.qualification != QUAL_PURE_BOND]
 
-    if opportunities:
-        lines.append(f"\n🎯 <b>{opportunity_title}</b>:")
-        for r, s, note in opportunities:
-            tag = f" [{_esc(note)}]" if note else ""
-            lines.append(
-                f"• #{r['id']} {_esc(s.fund_name)}: <b>{s.score:.1f}</b> "
-                f"{level_emoji(s.effective_level)}{s.effective_level}{tag}"
-            )
+    lines = [header_tag]
 
+    conclusion_parts: list[str] = []
+    if opportunities:
+        conclusion_parts.append(f"{len(opportunities)} 只进入可买区间")
+    if fresh_risks:
+        conclusion_parts.append(f"{len(fresh_risks)} 只触发防追高提醒（建议新钱暂缓）")
     if stale_items:
-        lines.append("\n⏳ <b>今日数据待更新（展示最新可用日期，暂不触发告警/不推进基线）</b>:")
-        for r, s, _ in stale_items:
+        conclusion_parts.append(f"{len(stale_items)} 只待今晚净值更新")
+    if not opportunities and not fresh_risks and evaluated_items:
+        if stale_items:
+            conclusion = f"已出净值的基金暂无新买点（已有继续持有）；另有 {len(stale_items)} 只待更新净值"
+        else:
+            conclusion = "暂无适合新买入的债基，存量继续持有、新钱先观望"
+    elif not evaluated_items and failed_items:
+        conclusion = f"今日拉取失败 {len(failed_items)} 只，请稍后重试"
+    else:
+        if not opportunities and fresh_risks:
+            conclusion_parts.insert(0, "暂无适合新买入的债基")
+        conclusion = "；".join(conclusion_parts) or "监控数据已更新"
+    lines.append(f"💡 <b>今日结论</b>: {_esc(conclusion)}")
+
+    if overview is not None:
+        repo_lag = (
+            f" [缓存:{_esc(overview.repo_date[5:])}]"
+            if overview.repo_date and overview.repo_date < overview.date
+            else ""
+        )
+        lines.append(
+            f"🏦 债市水温 ({_esc(overview.date)}): "
+            f"国债 1年 <code>{_fmt_num(overview.tsy_y1, '.2f', '%')}</code> | "
+            f"3年 <code>{_fmt_num(overview.tsy_y3, '.2f', '%')}</code> | "
+            f"5年 <code>{_fmt_num(overview.tsy_y5, '.2f', '%')}</code> | "
+            f"10年 <code>{_fmt_num(overview.tsy_y10, '.2f', '%')}</code>"
+        )
+        lines.append(
+            f"💧 资金成本 <code>{_fmt_num(overview.fdr007_ma20, '.2f', '%')}</code>{repo_lag} | "
+            f"信用利差 <code>{_bps_to_pct(overview.credit_3y_bps)}</code> "
+            f"(近3年{_fmt_pct01(overview.credit_3y_pct3y)}分位)"
+        )
+
+    if opportunities:
+        lines.append(f"\n🎯 <b>{_esc(opportunity_title)}</b>:")
+        for r, s, note in opportunities:
+            short_label = get_bucket_meta(s.bucket).short_label
+            lbl = OPPORTUNITY_LEVEL_LABELS.get(s.effective_level, s.effective_level)
+            hnote = _human_trigger_note(note)
+            tag = f" [{_esc(hnote)}]" if hnote else ""
             lines.append(
-                f"• #{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>): "
-                f"{_esc('；'.join(s.stale_reasons))}"
+                f"• [{_esc(short_label)}] #{r['id']} {_esc(s.fund_name)}："
+                f"<b>{s.score:.1f}分</b> {level_emoji(s.effective_level)}{_esc(lbl)}{tag}"
             )
 
     if fresh_risks:
-        lines.append("\n🚨 <b>战术风险预警（规避追高/留意回撤）</b>:")
+        lines.append("\n⚠️ <b>防追高提醒（建议新钱暂缓买入，持有的留意短期回撤）</b>:")
         for r, s, _ in fresh_risks:
+            short_label = get_bucket_meta(s.bucket).short_label
+            reasons_txt = "、".join(_human_risk_reason(reason) for reason in s.risk_reasons)
+            detail_bits: list[str] = []
+            if s.carry_bps is not None:
+                detail_bits.append(f"息差 {_bps_to_pct(s.carry_bps, signed=True)}")
+            if s.yield_vs_ma60_bps is not None:
+                if s.yield_vs_ma60_bps < 0:
+                    detail_bits.append(f"利率较近3月均值偏低 {_bps_to_pct(abs(s.yield_vs_ma60_bps))}")
+                else:
+                    detail_bits.append(f"利率较近3月均值偏高 {_bps_to_pct(s.yield_vs_ma60_bps)}")
+            extra = f"（{'，'.join(detail_bits)}）" if detail_bits else ""
             lines.append(
-                f"• #{r['id']} {_esc(s.fund_name)}{_qual_badge(s.qualification)}: "
-                f"{_esc('、'.join(s.risk_reasons))} "
-                f"(Carry {_fmt_num(s.carry_bps, '+.0f', 'bps')}, 偏离MA60 {_fmt_num(s.yield_vs_ma60_bps, '+.1f', 'bps')})"
+                f"• [{_esc(short_label)}] #{r['id']} {_esc(s.fund_name)}{_qual_badge(s.qualification)}："
+                f"{_esc(reasons_txt)}{_esc(extra)}"
             )
 
+    if stale_items:
+        lines.append("\n⏳ <b>今日数据待更新（暂不触发告警，稍后自动补查）</b>:")
+        grouped: dict[str, list[str]] = {}
+        for r, s, _ in stale_items:
+            reason_key = "；".join(s.stale_reasons) or f"净值仍停留在 {s.nav_date}"
+            grouped.setdefault(reason_key, []).append(
+                f"#{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>)"
+            )
+        for reason_key, fund_strs in grouped.items():
+            lines.append(f"• {_esc(reason_key)}：{'、'.join(fund_strs)}")
+
     if non_pure_items:
-        lines.append("\n⚠️ <b>纯债资格提示（已自动排除出纯债入场提醒）</b>:")
+        lines.append("\n⚠️ <b>纯债资格提示（已自动排除出纯债买入提醒）</b>:")
         for r, s in non_pure_items:
             lines.append(
                 f"• #{r['id']} {_esc(s.fund_name)}{_qual_badge(s.qualification)}: "
@@ -388,19 +465,24 @@ def format_daily_briefing_chunks(
             )
 
     if sorted_items:
-        lines.append("\n📋 <b>全部监控优先级排序</b>:")
+        lines.append("\n📋 <b>全部监控一览</b>（满分100，≥60 可考虑分批买）:")
         for r, s, note in sorted_items:
+            short_label = get_bucket_meta(s.bucket).short_label
+            lvl_label = OPPORTUNITY_LEVEL_LABELS.get(s.effective_level, s.effective_level)
             risk_badge = " 🚨" if s.risk_flag else ""
-            cap_badge = " 🛡锁" if s.knife_capped else ""
-            stale_badge = f" [待更新:{s.nav_date}]" if s.is_stale else ""
+            cap_badge = " 🛡防追跌封顶" if s.knife_capped else ""
+            stale_badge = f" [待更新:{s.nav_date[5:]}]" if s.is_stale else ""
             qual_badge = _qual_badge(s.qualification)
-            delta_txt = _fmt_delta(s.score_delta)
-            note_txt = f" ({_esc(note)})" if note else ""
+            delta_txt = "" if s.is_stale else _fmt_delta(s.score_delta)
+            carry_txt = "" if s.is_stale else f" | 息差 {_bps_to_pct(s.carry_bps, signed=True)}"
+            hnote = _human_trigger_note(note)
+            note_txt = f" · {_esc(hnote)}" if hnote else ""
             lines.append(
-                f"• <b>{s.score:.1f}</b>{delta_txt} {level_emoji(s.effective_level)}{s.effective_level}"
+                f"• [{_esc(short_label)}] <b>{s.score:.1f}分</b>{delta_txt} "
+                f"{level_emoji(s.effective_level)}{_esc(lvl_label)}"
                 f"{cap_badge}{risk_badge}{stale_badge} "
                 f"| #{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>){qual_badge}"
-                f" | Carry {_fmt_num(s.carry_bps, '+.0f', 'bps')}{note_txt}"
+                f"{carry_txt}{note_txt}"
             )
 
     if failed_items:
@@ -418,7 +500,7 @@ def format_daily_briefing(
     overview: Optional[MacroOverview],
     evaluated_items: list[tuple[dict[str, Any], BondSnapshot, Optional[str]]],
     failed_items: list[tuple[dict[str, Any], str]],
-    header_tag: str = "📊 <b>每日债基机会与风控简报</b>",
+    header_tag: str = "📊 <b>每日债基机会简报</b>",
 ) -> str:
     """Format daily briefing as a single joined string (for callers expecting str)."""
     return "\n\n".join(

@@ -37,6 +37,22 @@ logger = logging.getLogger(__name__)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
+async def _notify_calendar_coverage_if_needed(bot) -> None:
+    cal_warning = await async_check_calendar_coverage(warn_days=30)
+    if cal_warning:
+        logger.warning("%s", cal_warning)
+        if ADMIN_USER_ID is not None:
+            try:
+                await bot.send_message(chat_id=ADMIN_USER_ID, text=cal_warning)
+            except Exception as exc:
+                logger.warning("发送日历覆盖预警给管理员失败: %s", exc)
+
+
+async def weekly_calendar_check_job(context) -> None:
+    """Periodically check trading calendar coverage on long-running containers."""
+    await _notify_calendar_coverage_if_needed(context.bot)
+
+
 async def post_init(application: Application) -> None:
     commands = [
         BotCommand("start", "开始使用债基机会 Bot"),
@@ -59,14 +75,7 @@ async def post_init(application: Application) -> None:
     except Exception as exc:
         logger.warning("设置命令菜单按钮失败: %s", exc)
 
-    cal_warning = await async_check_calendar_coverage(warn_days=30)
-    if cal_warning:
-        logger.warning("%s", cal_warning)
-        if ADMIN_USER_ID is not None:
-            try:
-                await application.bot.send_message(chat_id=ADMIN_USER_ID, text=cal_warning)
-            except Exception as exc:
-                logger.warning("发送日历覆盖预警给管理员失败: %s", exc)
+    await _notify_calendar_coverage_if_needed(application.bot)
 
     logger.info("Bond Opportunity Bot 初始化完成。")
 
@@ -136,6 +145,13 @@ def main() -> None:
             scheduled.append(t_str)
         except Exception as exc:
             logger.error("无效简报时间 %r: %s", t_str, exc)
+
+    job_queue.run_repeating(
+        weekly_calendar_check_job,
+        interval=7 * 86400,
+        first=7 * 86400,
+        name="bond_weekly_calendar_check",
+    )
 
     logger.info("已注册每日简报时间 (Asia/Shanghai): %s", scheduled or "无")
     application.run_polling()

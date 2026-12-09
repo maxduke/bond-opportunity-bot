@@ -234,3 +234,42 @@ def test_macro_actual_dates_and_repo_expiry():
     assert long_gap.nav_date < today.date().isoformat()
     assert any("FDR007" in reason for reason in long_gap.stale_reasons)
 
+
+def test_late_nav_does_not_falsely_mark_macro_stale():
+    wide = _make_synthetic_macro()
+    macro_df = prepare_macro_features(wide)
+    today = wide["date"].iloc[-1].strftime("%Y-%m-%d")
+    yesterday = wide["date"].iloc[-2].strftime("%Y-%m-%d")
+    nav_late = _make_nav(wide["date"].iloc[:-1])
+
+    snap = evaluate_latest_snapshot(
+        "015736", "长盛盛裕纯债D", "mid_long_credit", nav_late, macro_df,
+        stock_pct=0.0, expected_date=today, fund_type="债券型-长债",
+    )
+    assert snap.nav_date == yesterday
+    assert snap.is_stale is True
+    assert len(snap.stale_reasons) == 1
+    assert "基金净值" in snap.stale_reasons[0]
+    assert "中债" not in snap.stale_reasons[0]
+
+
+def test_score_delta_falls_back_to_prev_trading_day_on_same_day_snapshot():
+    wide = _make_synthetic_macro()
+    wide.loc[wide.index[-1], "tsy_y5"] = wide.loc[wide.index[-2], "tsy_y5"] + 0.30
+    macro_df = prepare_macro_features(wide)
+    nav_df = _make_nav(wide["date"])
+
+    base_snap = evaluate_latest_snapshot("015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_df)
+    same_day_prev = {
+        "nav_date": base_snap.nav_date,
+        "score": base_snap.score,
+        "breakdown_json": json.dumps(base_snap.to_breakdown_dict()),
+    }
+    snap = evaluate_latest_snapshot(
+        "015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_df, prev_snapshot=same_day_prev
+    )
+    assert snap.score_delta is not None
+    assert snap.score_delta > 0.0
+    assert snap.factor_deltas is not None
+
+

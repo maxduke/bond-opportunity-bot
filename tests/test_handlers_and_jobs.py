@@ -31,6 +31,10 @@ def _make_snap(
     level: str,
     risk: bool = False,
     *,
+    bucket: str = "mid_long_credit",
+    bucket_label: str = "中长纯债 / 信用",
+    bench_tenor: str = "tsy_y5",
+    tenor_label: str = "5Y国债",
     raw_level: str | None = None,
     knife_capped: bool = False,
     qualification: str = QUAL_PURE_BOND,
@@ -39,14 +43,21 @@ def _make_snap(
     stale_reasons: tuple[str, ...] = (),
     nav_date: str = "2026-12-01",
     macro_date: str = "2026-12-01",
+    carry_bps: float = 45.0,
+    yield_vs_ma60_bps: float = 6.0,
+    yield_3y_pct: float = 0.65,
+    yield_1y_pct: float = 0.70,
+    credit_3y_bps: float = 48.0,
+    nav_rsi14: float = 52.0,
+    score_delta: float | None = None,
 ) -> BondSnapshot:
     return BondSnapshot(
         fund_code=code,
         fund_name=name,
-        bucket="mid_long_credit",
-        bucket_label="中长纯债 / 信用",
-        bench_tenor="tsy_y5",
-        tenor_label="5Y国债",
+        bucket=bucket,
+        bucket_label=bucket_label,
+        bench_tenor=bench_tenor,
+        tenor_label=tenor_label,
         nav_date=nav_date,
         macro_date=macro_date,
         score=score,
@@ -63,18 +74,19 @@ def _make_snap(
         yield_ma60_score=8.0,
         stabilization_score=6.0,
         bench_yield=2.10,
-        yield_3y_pct=0.65,
-        yield_1y_pct=0.70,
+        yield_3y_pct=yield_3y_pct,
+        yield_1y_pct=yield_1y_pct,
         fdr007_ma20=1.65,
-        carry_bps=45.0,
-        credit_3y_bps=48.0,
-        yield_vs_ma60_bps=6.0,
+        carry_bps=carry_bps,
+        credit_3y_bps=credit_3y_bps,
+        yield_vs_ma60_bps=yield_vs_ma60_bps,
         yield_chg5_bps=1.0,
         yield_chg20_bps=4.0,
         nav_ret5_bps=3.0,
-        nav_rsi14=52.0,
+        nav_rsi14=nav_rsi14,
         unit_nav=1.08,
         reinv_nav=1.20,
+        score_delta=score_delta,
         qualification=qualification,
         is_stale=is_stale,
         stale_reasons=stale_reasons,
@@ -106,10 +118,12 @@ class _FakeMessage:
     def __init__(self, text: str = ""):
         self.text = text
         self.replies: list[tuple[str, dict]] = []
+        self.children: list[_FakeMessage] = []
 
     async def reply_text(self, text: str, **kwargs):
         msg = _FakeMessage(text)
         self.replies.append((text, kwargs))
+        self.children.append(msg)
         return msg
 
     async def edit_text(self, text: str, **kwargs):
@@ -600,5 +614,199 @@ def test_scoring_date_and_summary_eligibility(monkeypatch):
         assert "配置建议" not in text
     valid = _make_snap("015736", "基金", 80.0, "STRONG")
     assert "配置建议" in format_check_summary(1, valid)[0]
+
+
+def test_risk_warning_hysteresis_prevents_flapping_and_silent_clear(temp_db, monkeypatch):
+    set_briefing_mode(1001, "smart", conn=temp_db)
+    r = create_rule(
+        1001, "007097", "汇添富中债1-3年国开债A", "rate_1_3y", True, 60.0,
+        score=20.0, level="NEUTRAL", risk_flag=False, nav_date="2026-12-08", conn=temp_db,
+    )
+
+    cur_snap_ref: list[BondSnapshot] = []
+
+    async def fake_trading(d):
+        return True
+
+    async def fake_macro(conn, **kwargs):
+        return {"refreshed": False}
+
+    async def fake_fund(conn, code, **kwargs):
+        return {"cached": True}
+
+    monkeypatch.setattr(jobs, "async_is_trading_day", fake_trading)
+    monkeypatch.setattr(jobs, "async_ensure_macro_fresh", fake_macro)
+    monkeypatch.setattr(jobs, "async_ensure_fund_fresh", fake_fund)
+    monkeypatch.setattr(jobs, "load_yield_wide", lambda conn: object())
+    monkeypatch.setattr(jobs, "prepare_macro_features", lambda w: object())
+    monkeypatch.setattr(jobs, "extract_macro_overview", lambda m: _make_overview())
+    monkeypatch.setattr(jobs, "load_fund_meta_row", lambda conn, code: {"name": "汇添富中债1-3年国开债A", "stock_pct": 0.0})
+    monkeypatch.setattr(jobs, "load_fund_nav", lambda conn, code: SimpleNamespace(empty=False))
+    monkeypatch.setattr(jobs, "evaluate_latest_snapshot", lambda **kwargs: cur_snap_ref[0])
+
+    sent: list[str] = []
+
+    async def fake_send(chat_id, text, **kwargs):
+        sent.append(text)
+
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=fake_send), bot_data={})
+
+    # 1. Entry into neg-carry risk (-9.1 bps) -> pushes once
+    cur_snap_ref.append(_make_snap(
+        "007097", "汇添富中债1-3年国开债A", 19.1, "NEUTRAL", risk=True,
+        bucket="rate_1_3y", bucket_label="1-3年政金/利率", bench_tenor="tsy_y3", tenor_label="3Y国债",
+        carry_bps=-20.0, yield_vs_ma60_bps=-9.1, yield_3y_pct=0.05,
+    ))
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert len(sent) == 1
+    assert get_rule(r["id"], conn=temp_db)["alert_baseline_risk_flag"] == 1
+
+    # 2. Bounces slightly to -7.5 bps (inside hysteresis buffer <= -5.0 bps) -> silent & keeps sticky flag
+    sent.clear()
+    cur_snap_ref[0] = _make_snap(
+        "007097", "汇添富中债1-3年国开债A", 20.5, "NEUTRAL", risk=False,
+        bucket="rate_1_3y", bucket_label="1-3年政金/利率", bench_tenor="tsy_y3", tenor_label="3Y国债",
+        carry_bps=-15.0, yield_vs_ma60_bps=-7.5, yield_3y_pct=0.08,
+    )
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert sent == []
+    assert get_rule(r["id"], conn=temp_db)["alert_baseline_risk_flag"] == 1
+
+    # 3. Dips back to -8.5 bps next day -> NO flapping alert!
+    cur_snap_ref[0] = _make_snap(
+        "007097", "汇添富中债1-3年国开债A", 19.5, "NEUTRAL", risk=True,
+        bucket="rate_1_3y", bucket_label="1-3年政金/利率", bench_tenor="tsy_y3", tenor_label="3Y国债",
+        carry_bps=-18.0, yield_vs_ma60_bps=-8.5, yield_3y_pct=0.06,
+    )
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert sent == []
+
+    # 4. Exits buffer cleanly (-2.0 bps, yield_3y_pct=0.25) -> silent clear & resets baseline flag
+    cur_snap_ref[0] = _make_snap(
+        "007097", "汇添富中债1-3年国开债A", 30.0, "NEUTRAL", risk=False,
+        bucket="rate_1_3y", bucket_label="1-3年政金/利率", bench_tenor="tsy_y3", tenor_label="3Y国债",
+        carry_bps=10.0, yield_vs_ma60_bps=-2.0, yield_3y_pct=0.25,
+    )
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert sent == []
+    assert get_rule(r["id"], conn=temp_db)["alert_baseline_risk_flag"] == 0
+
+    # 5. New independent risk cycle -> pushes again
+    cur_snap_ref[0] = _make_snap(
+        "007097", "汇添富中债1-3年国开债A", 18.0, "NEUTRAL", risk=True,
+        bucket="rate_1_3y", bucket_label="1-3年政金/利率", bench_tenor="tsy_y3", tenor_label="3Y国债",
+        carry_bps=-22.0, yield_vs_ma60_bps=-10.0, yield_3y_pct=0.04,
+    )
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert len(sent) == 1
+
+
+def test_batch_check_reuses_macro_once(temp_db, monkeypatch):
+    create_rule(1001, "004155", "中信保诚至泰中短债A", "short_credit", True, 60.0, conn=temp_db)
+    create_rule(1001, "015736", "长盛盛裕纯债D", "mid_long_credit", True, 60.0, conn=temp_db)
+    create_rule(1001, "007097", "汇添富中债1-3年国开债A", "rate_1_3y", True, 60.0, conn=temp_db)
+
+    macro_calls = 0
+
+    async def fake_macro(conn, **kwargs):
+        nonlocal macro_calls
+        macro_calls += 1
+        return {"refreshed": False}
+
+    async def fake_fund(conn, code, **kwargs):
+        return {"cached": True}
+
+    monkeypatch.setattr(handlers, "expected_scoring_date", AsyncMock(return_value="2026-12-01"))
+    monkeypatch.setattr(handlers, "async_ensure_macro_fresh", fake_macro)
+    monkeypatch.setattr(handlers, "async_ensure_fund_fresh", fake_fund)
+    monkeypatch.setattr(handlers, "load_yield_wide", lambda conn: SimpleNamespace(empty=True))
+    monkeypatch.setattr(handlers, "load_fund_meta_row", lambda conn, code: {"name": code, "stock_pct": 0.0})
+    monkeypatch.setattr(handlers, "load_fund_nav", lambda conn, code: SimpleNamespace(empty=False))
+    monkeypatch.setattr(
+        handlers,
+        "evaluate_latest_snapshot",
+        lambda fund_code, fund_name, **kwargs: _make_snap(fund_code, fund_name, 55.0, "WATCH"),
+    )
+
+    msg = _FakeMessage("/bondcheck")
+    upd = SimpleNamespace(effective_user=SimpleNamespace(id=1001), message=msg, callback_query=None)
+    asyncio.run(handlers.check_bond_command(upd, SimpleNamespace(args=[])))
+    assert macro_calls == 1
+
+
+def test_toggle_resume_handles_fetch_error_and_html_escapes_errors(temp_db, monkeypatch):
+    r = create_rule(1001, "015736", "基金<A&B>", "mid_long_credit", True, 60.0, conn=temp_db)
+    set_rule_active(r["id"], False, conn=temp_db)
+
+    async def failing_eval(*args, **kwargs):
+        raise TimeoutError("upstream timeout <502>")
+
+    monkeypatch.setattr(handlers, "evaluate_fund_for_rule", failing_eval)
+    cb_msg = _FakeMessage()
+    query = SimpleNamespace(
+        data=f"bond:toggle:{r['id']}:0",
+        answer=AsyncMock(),
+        message=cb_msg,
+        edit_message_text=AsyncMock(),
+    )
+    upd = SimpleNamespace(effective_user=SimpleNamespace(id=1001), message=None, callback_query=query)
+    asyncio.run(handlers.bond_callback(upd, SimpleNamespace()))
+    assert any("恢复规则" in txt and "upstream timeout" in txt for txt, _ in cb_msg.replies)
+
+    # /addpresets HTML escapes error strings containing <Response [502]>
+    monkeypatch.setattr(handlers, "expected_scoring_date", AsyncMock(return_value="2026-12-01"))
+    monkeypatch.setattr(handlers, "async_ensure_macro_fresh", AsyncMock(return_value={"refreshed": False}))
+    monkeypatch.setattr(handlers, "load_yield_wide", lambda conn: SimpleNamespace(empty=True))
+
+    async def fail_preset(code, **kwargs):
+        raise RuntimeError("<Response [502]>")
+
+    monkeypatch.setattr(handlers, "evaluate_fund_for_rule", fail_preset)
+    msg_pre = _FakeMessage("/addpresets")
+    upd_pre = SimpleNamespace(effective_user=SimpleNamespace(id=1001), message=msg_pre, callback_query=None)
+    asyncio.run(handlers.add_presets_command(upd_pre, SimpleNamespace(args=[])))
+    final_html = msg_pre.children[-1].text
+    assert "&lt;Response [502]&gt;" in final_html
+
+
+def test_briefing_groups_identical_stale_reasons_and_uses_plain_chinese():
+    items = [
+        (
+            {"id": 5, "min_score": 60.0},
+            _make_snap(
+                "015736", "长盛盛裕纯债D", 21.7, "NEUTRAL",
+                bucket="mid_long_credit", bucket_label="中长纯债 / 信用",
+                is_stale=True, nav_date="2026-12-08", score_delta=0.0,
+                stale_reasons=("基金净值仍停留在 2026-12-08（待更新至 2026-12-09）",),
+            ),
+            None,
+        ),
+        (
+            {"id": 2, "min_score": 60.0},
+            _make_snap(
+                "007194", "长城短债A", 20.4, "NEUTRAL",
+                bucket="short_credit", bucket_label="短债 / 中短信用",
+                is_stale=True, nav_date="2026-12-08", score_delta=0.0,
+                stale_reasons=("基金净值仍停留在 2026-12-08（待更新至 2026-12-09）",),
+            ),
+            None,
+        ),
+        (
+            {"id": 7, "min_score": 60.0},
+            _make_snap(
+                "007097", "汇添富中债1-3年国开债A", 19.1, "NEUTRAL", risk=True,
+                bucket="rate_1_3y", bucket_label="1-3年政金/利率", bench_tenor="tsy_y3", tenor_label="3Y国债",
+                nav_date="2026-12-09", carry_bps=-20.0, yield_vs_ma60_bps=-9.1, score_delta=-0.2,
+            ),
+            "进入风险预警",
+        ),
+    ]
+    chunks = format_daily_briefing_chunks(_make_overview(), items, [])
+    text = "\n".join(chunks)
+    assert "今日结论" in text
+    assert "[1-3Y利率]" in text
+    assert "利率偏低且倒挂（追高易回撤）" in text
+    assert "基金净值仍停留在 2026-12-08（待更新至 2026-12-09）：#5 长盛盛裕纯债D (<code>015736</code>)、#2 长城短债A (<code>007194</code>)" in text
+    assert "(+0.0)" not in text
 
 

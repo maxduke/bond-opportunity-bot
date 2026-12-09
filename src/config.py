@@ -89,7 +89,7 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 ADMIN_USER_ID = _parse_int("ADMIN_USER_ID", None)
 DB_FILE = os.getenv("DB_FILE", str(PROJECT_ROOT / "data" / "bond_bot.db")).strip()
 
-BRIEFING_TIMES_STR = os.getenv("DAILY_BRIEFING_TIMES", "21:30").strip()
+BRIEFING_TIMES_STR = os.getenv("DAILY_BRIEFING_TIMES", "22:00").strip()
 BOND_ALERT_THRESHOLD = _parse_float("BOND_ALERT_THRESHOLD", 60.0)
 DATA_CACHE_TTL_HOURS = _parse_float("DATA_CACHE_TTL_HOURS", 6.0)
 REPO_CACHE_MAX_AGE_DAYS = 7
@@ -101,19 +101,19 @@ _PARSED_STALE_RETRY = _parse_int("STALE_RETRY_DELAY_SECONDS", 2700)
 STALE_RETRY_DELAY_SECONDS = 2700 if _PARSED_STALE_RETRY is None else _PARSED_STALE_RETRY
 
 OPPORTUNITY_LEVEL_LABELS = {
-    "NEUTRAL": "中性",
-    "WATCH": "关注",
-    "MODERATE": "适中配置",
-    "STRONG": "强配置窗口",
-    "RARE": "罕见击球区",
+    "NEUTRAL": "观望",
+    "WATCH": "留意",
+    "MODERATE": "可分批买",
+    "STRONG": "重点加配",
+    "RARE": "高位分批",
 }
 
 OPPORTUNITY_LEVEL_ACTIONS = {
-    "NEUTRAL": "赔率一般，存量持有，新资金不急追高",
-    "WATCH": "进入合理区间，留意回调配置机会",
-    "MODERATE": "利率/利差安全垫较好，适合分批配置闲钱",
-    "STRONG": "高胜率赔率区，适合重点加配",
-    "RARE": "评分处于历史高位，短期回撤仍可能较大，继续观察利率与净值变化",
+    "NEUTRAL": "债市当前偏贵，已有份额继续拿着，新钱先不急着买",
+    "WATCH": "价格回到合理区，可以开始留意回调后的买点",
+    "MODERATE": "性价比不错、安全垫较厚，适合把闲钱分批买入",
+    "STRONG": "历史胜率较高的买点区间，适合重点加配",
+    "RARE": "估值处于历史高位区（长期划算，但短期波动仍可能较大，宜分批勿一把梭）",
 }
 
 

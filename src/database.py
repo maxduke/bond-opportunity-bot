@@ -176,6 +176,8 @@ def db_init(db_path: str | Path | None = None, admin_user_id: int | None = None)
         path_obj = Path(resolved)
         _ensure_writable_db_dir(path_obj)
         conn = sqlite3.connect(resolved, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.row_factory = sqlite3.Row
         init_schema(conn)
         _CONN = conn
