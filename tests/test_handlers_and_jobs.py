@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timezone
+from html.parser import HTMLParser
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,8 +16,10 @@ from src.database import (
     create_rule,
     db_close,
     db_init,
+    get_latest_snapshot,
     get_rule,
     list_user_rules,
+    save_snapshot,
     set_briefing_mode,
     set_rule_active,
 )
@@ -50,7 +53,11 @@ def _make_snap(
     credit_3y_bps: float = 48.0,
     nav_rsi14: float = 52.0,
     score_delta: float | None = None,
+    risk_reasons: tuple[str, ...] | None = None,
 ) -> BondSnapshot:
+    resolved_reasons = (
+        risk_reasons if risk_reasons is not None else (("低估负Carry追高",) if risk else ())
+    )
     return BondSnapshot(
         fund_code=code,
         fund_name=name,
@@ -65,7 +72,7 @@ def _make_snap(
         effective_level=level,
         knife_capped=knife_capped,
         risk_flag=risk,
-        risk_reasons=("低估负Carry追高",) if risk else (),
+        risk_reasons=resolved_reasons,
         equity_warning=equity_warning,
         yield_3y_score=18.0,
         yield_1y_score=10.0,
@@ -808,5 +815,162 @@ def test_briefing_groups_identical_stale_reasons_and_uses_plain_chinese():
     assert "利率偏低且倒挂（追高易回撤）" in text
     assert "基金净值仍停留在 2026-12-08（待更新至 2026-12-09）：#5 长盛盛裕纯债D (<code>015736</code>)、#2 长城短债A (<code>007194</code>)" in text
     assert "(+0.0)" not in text
+
+
+class _BalancedHTMLValidator(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.stack: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        assert self.stack and self.stack[-1] == tag, f"Mismatched tag </{tag}> vs {self.stack}"
+        self.stack.pop()
+
+
+def test_120_grouped_stale_rules_split_cleanly_with_valid_html():
+    items = []
+    for i in range(1, 121):
+        code = f"{i:06d}"
+        items.append(
+            (
+                {"id": i, "min_score": 60.0},
+                _make_snap(
+                    code, f"长盛盛裕纯债测试{i:03d}号", 21.0, "NEUTRAL",
+                    is_stale=True, nav_date="2026-12-08",
+                    stale_reasons=("基金净值仍停留在 2026-12-08（待更新至 2026-12-09）",),
+                ),
+                None,
+            )
+        )
+    chunks = format_daily_briefing_chunks(_make_overview(), items, [])
+    assert len(chunks) >= 3
+    assert all(len(c) <= 3800 for c in chunks)
+    for chunk in chunks:
+        parser = _BalancedHTMLValidator()
+        parser.feed(chunk)
+        parser.close()
+        assert parser.stack == []
+    joined = "\n".join(chunks)
+    for i in range(1, 121):
+        assert f"<code>{i:06d}</code>" in joined
+
+
+def test_stale_or_unverified_card_hides_buy_action_labels():
+    forbidden = ("重点加配", "可分批买", "高位分批", "配置建议")
+    for stale, qual in ((True, QUAL_PURE_BOND), (False, QUAL_UNVERIFIED)):
+        snap = _make_snap(
+            "015736", "测试纯债", 78.0, "STRONG", is_stale=stale, qualification=qual
+        )
+        card_text, _ = format_check_summary(1, snap)
+        brief_text = "\n".join(format_daily_briefing_chunks(_make_overview(), [({"id": 1, "min_score": 60.0}, snap, None)], []))
+        for word in forbidden:
+            assert word not in card_text
+            assert word not in brief_text
+
+    fresh_snap = _make_snap("015736", "测试纯债", 78.0, "STRONG")
+    fresh_card, _ = format_check_summary(1, fresh_snap)
+    assert "重点加配" in fresh_card
+    assert "配置建议" in fresh_card
+
+
+def test_per_reason_hysteresis_allows_new_different_risk_reason(temp_db, monkeypatch):
+    set_briefing_mode(1001, "smart", conn=temp_db)
+    r = create_rule(
+        1001, "007097", "汇添富中债1-3年国开债A", "rate_1_3y", True, 60.0,
+        score=20.0, level="NEUTRAL", risk_flag=False, nav_date="2026-12-08",
+        risk_reasons=(), conn=temp_db,
+    )
+    cur_snap_ref: list[BondSnapshot] = []
+
+    monkeypatch.setattr(jobs, "async_is_trading_day", AsyncMock(return_value=True))
+    monkeypatch.setattr(jobs, "async_ensure_macro_fresh", AsyncMock(return_value={"refreshed": False}))
+    monkeypatch.setattr(jobs, "async_ensure_fund_fresh", AsyncMock(return_value={"cached": True}))
+    monkeypatch.setattr(jobs, "load_yield_wide", lambda conn: object())
+    monkeypatch.setattr(jobs, "prepare_macro_features", lambda w: object())
+    monkeypatch.setattr(jobs, "extract_macro_overview", lambda m: _make_overview())
+    monkeypatch.setattr(jobs, "load_fund_meta_row", lambda conn, code: {"name": "汇添富中债1-3年国开债A", "stock_pct": 0.0})
+    monkeypatch.setattr(jobs, "load_fund_nav", lambda conn, code: SimpleNamespace(empty=False))
+    monkeypatch.setattr(jobs, "evaluate_latest_snapshot", lambda **kwargs: cur_snap_ref[0])
+
+    sent: list[str] = []
+
+    async def fake_send(chat_id, text, **kwargs):
+        sent.append(text)
+
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=fake_send), bot_data={})
+
+    # 1. Neg-carry triggers initially
+    cur_snap_ref.append(_make_snap(
+        "007097", "汇添富中债1-3年国开债A", 19.0, "NEUTRAL", risk=True,
+        bucket="rate_1_3y", bucket_label="1-3年政金/利率", bench_tenor="tsy_y3", tenor_label="3Y国债",
+        carry_bps=-20.0, yield_vs_ma60_bps=-9.1, yield_3y_pct=0.05, credit_3y_bps=40.0,
+        risk_reasons=("低估负Carry追高",),
+    ))
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert len(sent) == 1
+    assert get_rule(r["id"], conn=temp_db)["alert_baseline_risk_reasons"] == "低估负Carry追高"
+
+    # 2. Exits neg-carry buffer (-2 bps) while credit spread is 26 bps (in tight-credit buffer) -> must NOT retain neg-carry flag
+    sent.clear()
+    cur_snap_ref[0] = _make_snap(
+        "007097", "汇添富中债1-3年国开债A", 28.0, "NEUTRAL", risk=False,
+        bucket="rate_1_3y", bucket_label="1-3年政金/利率", bench_tenor="tsy_y3", tenor_label="3Y国债",
+        carry_bps=12.0, yield_vs_ma60_bps=-2.0, yield_3y_pct=0.20, credit_3y_bps=26.0, yield_1y_pct=0.18,
+    )
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert sent == []
+    assert get_rule(r["id"], conn=temp_db)["alert_baseline_risk_flag"] == 0
+    assert get_rule(r["id"], conn=temp_db)["alert_baseline_risk_reasons"] == ""
+
+    # 3. Credit spread drops to 23 bps -> new different reason MUST trigger smart alert!
+    cur_snap_ref[0] = _make_snap(
+        "007097", "汇添富中债1-3年国开债A", 24.0, "NEUTRAL", risk=True,
+        bucket="rate_1_3y", bucket_label="1-3年政金/利率", bench_tenor="tsy_y3", tenor_label="3Y国债",
+        carry_bps=12.0, yield_vs_ma60_bps=-2.0, yield_3y_pct=0.20, credit_3y_bps=23.0, yield_1y_pct=0.15,
+        risk_reasons=("信用利差极度压缩",),
+    )
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    assert len(sent) == 1
+
+
+def test_stale_snapshot_saves_when_score_or_diagnostics_change(temp_db, monkeypatch):
+    set_briefing_mode(1001, "on", conn=temp_db)
+    r = create_rule(
+        1001, "015736", "长盛盛裕纯债D", "mid_long_credit", True, 60.0,
+        score=65.0, level="MODERATE", risk_flag=False, nav_date="2026-12-01", conn=temp_db,
+    )
+    old_fresh = _make_snap("015736", "长盛盛裕纯债D", 65.0, "MODERATE", is_stale=False)
+    save_snapshot(r["id"], 1001, old_fresh, conn=temp_db)
+
+    stale_revised = _make_snap(
+        "015736", "长盛盛裕纯债D", 50.0, "WATCH", is_stale=True,
+        stale_reasons=("基金净值仍停留在 2026-12-01（待更新至 2026-12-02）",),
+    )
+
+    monkeypatch.setattr(jobs, "async_is_trading_day", AsyncMock(return_value=True))
+    monkeypatch.setattr(jobs, "async_ensure_macro_fresh", AsyncMock(return_value={"refreshed": False}))
+    monkeypatch.setattr(jobs, "async_ensure_fund_fresh", AsyncMock(return_value={"cached": True}))
+    monkeypatch.setattr(jobs, "load_yield_wide", lambda conn: object())
+    monkeypatch.setattr(jobs, "prepare_macro_features", lambda w: object())
+    monkeypatch.setattr(jobs, "extract_macro_overview", lambda m: _make_overview())
+    monkeypatch.setattr(jobs, "load_fund_meta_row", lambda conn, code: {"name": "长盛盛裕纯债D", "stock_pct": 0.0})
+    monkeypatch.setattr(jobs, "load_fund_nav", lambda conn, code: SimpleNamespace(empty=False))
+    monkeypatch.setattr(jobs, "evaluate_latest_snapshot", lambda **kwargs: stale_revised)
+
+    ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()), bot_data={})
+    asyncio.run(jobs.daily_briefing_job(ctx))
+
+    latest = get_latest_snapshot(r["id"], conn=temp_db)
+    assert latest["score"] == 50.0
+    count_before = temp_db.execute("SELECT COUNT(*) FROM bond_snapshots WHERE rule_id = ?", (r["id"],)).fetchone()[0]
+
+    # Identical stale snapshot on a subsequent run MUST be deduplicated
+    asyncio.run(jobs.daily_briefing_job(ctx))
+    count_after = temp_db.execute("SELECT COUNT(*) FROM bond_snapshots WHERE rule_id = ?", (r["id"],)).fetchone()[0]
+    assert count_after == count_before
+
 
 

@@ -427,6 +427,9 @@ def evaluate_latest_snapshot(
 
     nav_dt = last["date"]
     nav_date_str = nav_dt.strftime("%Y-%m-%d") if hasattr(nav_dt, "strftime") else str(nav_dt)[:10]
+    raw_nav_dt = pd.to_datetime(nav_df["date"]).max()
+    raw_nav_date_str = raw_nav_dt.strftime("%Y-%m-%d") if hasattr(raw_nav_dt, "strftime") else str(raw_nav_dt)[:10]
+    fell_back = raw_nav_date_str > nav_date_str
     macro_date_str = last["macro_date"].strftime("%Y-%m-%d")
     qualification, equity_warning = classify_fund_qualification(stock_pct, preset_is_pure, fund_type=fund_type)
 
@@ -442,21 +445,50 @@ def evaluate_latest_snapshot(
 
     stale_list: list[str] = []
     if expected_date:
-        if nav_date_str < expected_date:
-            stale_list.append(f"基金净值仍停留在 {nav_date_str}（待更新至 {expected_date}）")
+        if raw_nav_date_str < expected_date:
+            stale_list.append(f"基金净值仍停留在 {raw_nav_date_str}（待更新至 {expected_date}）")
         if avail_macro_date_str < expected_date:
             stale_list.append(f"中债收益率曲线仍停留在 {avail_macro_date_str}（待更新至 {expected_date}）")
         elif macro_date_str < nav_date_str:
             stale_list.append(f"对应交易日中债曲线停留在 {macro_date_str}（滞后于净值日 {nav_date_str}）")
-    effective_repo_dt = (
-        avail_repo_dt if (expected_date and nav_date_str < expected_date) else last["repo_obs_date"]
-    )
-    if pd.isna(effective_repo_dt):
-        stale_list.append("缺少可用资金利率(FDR007)数据")
-    elif (pd.Timestamp(expected_date or nav_date_str) - effective_repo_dt).days > REPO_CACHE_MAX_AGE_DAYS:
-        stale_list.append(
-            f"资金利率(FDR007)最近观测为 {effective_repo_dt.date()}，已超过 {REPO_CACHE_MAX_AGE_DAYS} 天"
+
+    if fell_back:
+        latest_row = panel.iloc[-1]
+        missing_inputs: list[str] = []
+        latest_repo_dt = latest_row.get("repo_obs_date")
+        latest_repo_age = (
+            (latest_row["date"] - latest_repo_dt).days if pd.notna(latest_repo_dt) else None
         )
+        if (
+            pd.isna(latest_row.get("fdr007_ma20"))
+            or latest_repo_age is None
+            or latest_repo_age > REPO_CACHE_MAX_AGE_DAYS
+        ):
+            missing_inputs.append("资金利率(FDR007)历史样本不足或已过期")
+        if (
+            pd.isna(latest_row.get("yield_3y_pct"))
+            or pd.isna(latest_row.get("yield_1y_pct"))
+            or pd.isna(latest_row.get("yield_vs_ma60_bps"))
+        ):
+            missing_inputs.append(f"{bmeta.tenor_label}历史收益率样本不足")
+        if pd.isna(latest_row.get("credit_3y_bps")):
+            missing_inputs.append("AAA 3Y信用利差缺失")
+        if pd.isna(latest_row.get("nav_ret5_bps")):
+            missing_inputs.append("近5日基金净值样本不足")
+        stale_list.append(
+            f"{raw_nav_date_str} 净值已更新但缺少评分输入（{'、'.join(missing_inputs) or '历史样本不足'}），"
+            f"暂回退至 {nav_date_str}"
+        )
+    else:
+        effective_repo_dt = (
+            avail_repo_dt if (expected_date and raw_nav_date_str < expected_date) else last["repo_obs_date"]
+        )
+        if pd.isna(effective_repo_dt):
+            stale_list.append("缺少可用资金利率(FDR007)数据")
+        elif (pd.Timestamp(expected_date or nav_date_str) - effective_repo_dt).days > REPO_CACHE_MAX_AGE_DAYS:
+            stale_list.append(
+                f"资金利率(FDR007)最近观测为 {effective_repo_dt.date()}，已超过 {REPO_CACHE_MAX_AGE_DAYS} 天"
+            )
     is_stale = bool(stale_list)
 
     score_val = round(float(last["score"]), 1)
@@ -478,11 +510,9 @@ def evaluate_latest_snapshot(
         ("yield_ma60_score", ma60_s),
         ("stabilization_score", stab_s),
     )
-    prev_nav_dt = prev_snapshot.get("nav_date") if prev_snapshot else None
-    use_prev_snapshot = bool(
-        prev_snapshot and (prev_nav_dt is None or str(prev_nav_dt) != nav_date_str)
-    )
-    if use_prev_snapshot and prev_snapshot is not None:
+    if fell_back:
+        pass
+    elif prev_snapshot is not None and prev_snapshot.get("nav_date") is None:
         breakdown = prev_snapshot.get("breakdown_json")
         if isinstance(breakdown, str):
             try:
@@ -499,17 +529,25 @@ def evaluate_latest_snapshot(
                 old_val = _finite_or_none(breakdown.get(key))
                 if old_val is not None:
                     factor_deltas[key] = round(cur_val - old_val, 1)
-    elif len(scored) >= 2:
-        prev_row = scored.iloc[-2]
-        raw_prev = _finite_or_none(prev_row.get("score"))
-        if raw_prev is not None:
-            prev_score = round(raw_prev, 1)
-            score_delta = round(score_val - prev_score, 1)
-            factor_deltas = {}
-            for key, cur_val in cur_factors:
-                old_val = _finite_or_none(prev_row.get(key))
-                if old_val is not None:
-                    factor_deltas[key] = round(cur_val - round(old_val, 1), 1)
+    else:
+        last_pos = int(panel.index.get_loc(scored.index[-1]))
+        if last_pos >= 1:
+            prev_row = panel.iloc[last_pos - 1]
+            prev_repo_dt = prev_row.get("repo_obs_date")
+            prev_valid = (
+                pd.notna(prev_row.get("score"))
+                and pd.notna(prev_repo_dt)
+                and (prev_row["date"] - prev_repo_dt).days <= REPO_CACHE_MAX_AGE_DAYS
+            )
+            raw_prev = _finite_or_none(prev_row.get("score")) if prev_valid else None
+            if raw_prev is not None:
+                prev_score = round(raw_prev, 1)
+                score_delta = round(score_val - prev_score, 1)
+                factor_deltas = {}
+                for key, cur_val in cur_factors:
+                    old_val = _finite_or_none(prev_row.get(key))
+                    if old_val is not None:
+                        factor_deltas[key] = round(cur_val - round(old_val, 1), 1)
 
     return BondSnapshot(
         fund_code=str(fund_code).strip(),

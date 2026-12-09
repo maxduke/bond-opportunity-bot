@@ -319,6 +319,7 @@ async def add_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             nav_date=snap.nav_date,
             qualification=snap.qualification,
             initialize_baseline=not snap.is_stale,
+            risk_reasons=snap.risk_reasons,
             conn=conn,
         )
         snap_id = save_snapshot(rule["id"], user_id, snap, is_alert=False, conn=conn)
@@ -375,6 +376,7 @@ async def add_presets_command(update: Update, context: ContextTypes.DEFAULT_TYPE
                 nav_date=snap.nav_date,
                 qualification=snap.qualification,
                 initialize_baseline=not snap.is_stale,
+                risk_reasons=snap.risk_reasons,
                 conn=conn,
             )
             save_snapshot(rule["id"], user_id, snap, is_alert=False, conn=conn)
@@ -544,6 +546,7 @@ async def toggle_rule_command(update: Update, context: ContextTypes.DEFAULT_TYPE
             baseline_risk_flag=snap.risk_flag,
             nav_date=snap.nav_date,
             baseline_qual=snap.qualification,
+            baseline_risk_reasons=snap.risk_reasons,
             conn=conn,
         )
         update_rule_observation(
@@ -721,6 +724,7 @@ async def bond_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     baseline_risk_flag=snap.risk_flag,
                     nav_date=snap.nav_date,
                     baseline_qual=snap.qualification,
+                    baseline_risk_reasons=snap.risk_reasons,
                     conn=conn,
                 )
                 update_rule_observation(

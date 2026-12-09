@@ -273,3 +273,54 @@ def test_score_delta_falls_back_to_prev_trading_day_on_same_day_snapshot():
     assert snap.factor_deltas is not None
 
 
+def test_today_nav_with_missing_fdr007_ma20_diagnoses_missing_input_not_late_nav():
+    wide = _make_synthetic_macro()
+    today_dt = wide["date"].iloc[-1]
+    yesterday_dt = wide["date"].iloc[-2]
+    today_str = today_dt.strftime("%Y-%m-%d")
+    yesterday_str = yesterday_dt.strftime("%Y-%m-%d")
+    # Blank prior 15 days of FDR007 so today has an FDR007 obs, but fdr007_ma20 rolling(20, min_periods=10) is NaN on today
+    wide.loc[wide.index[-20:-5], "fdr007"] = np.nan
+    wide.loc[wide.index[-5:-1], "fdr007"] = np.nan
+    macro_df = prepare_macro_features(wide)
+    nav_df = _make_nav(wide["date"])
+
+    snap = evaluate_latest_snapshot(
+        "015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_df,
+        stock_pct=0.0, expected_date=today_str, fund_type="债券型-长债",
+    )
+    assert snap.is_stale is True
+    assert snap.nav_date < today_str
+    assert snap.score_delta is None
+    assert not any("基金净值仍停留在" in r for r in snap.stale_reasons)
+    assert any("缺少评分输入" in r and "FDR007" in r for r in snap.stale_reasons)
+    assert not any(yesterday_str == today_str for _ in [1])
+
+
+def test_score_delta_consistent_with_10_day_old_snapshot_and_repeat_check():
+    wide = _make_synthetic_macro()
+    wide.loc[wide.index[-1], "tsy_y5"] = wide.loc[wide.index[-2], "tsy_y5"] + 0.25
+    macro_df = prepare_macro_features(wide)
+    nav_df = _make_nav(wide["date"])
+
+    old_snap = {
+        "nav_date": wide["date"].iloc[-11].strftime("%Y-%m-%d"),
+        "score": 10.0,
+        "breakdown_json": json.dumps({"yield_3y_score": 0.0}),
+    }
+    first = evaluate_latest_snapshot(
+        "015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_df, prev_snapshot=old_snap
+    )
+    same_day_snap = {
+        "nav_date": first.nav_date,
+        "score": first.score,
+        "breakdown_json": json.dumps(first.to_breakdown_dict()),
+    }
+    second = evaluate_latest_snapshot(
+        "015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_df, prev_snapshot=same_day_snap
+    )
+    assert first.score_delta is not None
+    assert first.score_delta == second.score_delta
+    assert first.factor_deltas == second.factor_deltas
+
+

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from typing import Any, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -83,9 +84,25 @@ def _human_trigger_note(note: Optional[str]) -> str:
     return "、".join(parts)
 
 
-def format_level_badge(level: str, knife_capped: bool = False) -> str:
-    emoji = level_emoji(level)
-    label = OPPORTUNITY_LEVEL_LABELS.get(level, level)
+NEUTRAL_LEVEL_LABELS = {
+    "NEUTRAL": "评分偏低",
+    "WATCH": "评分中等",
+    "MODERATE": "评分偏高",
+    "STRONG": "评分高",
+    "RARE": "评分极高",
+}
+
+
+def _level_display(level: str, *, actionable: bool = True) -> tuple[str, str]:
+    if actionable:
+        return level_emoji(level), OPPORTUNITY_LEVEL_LABELS.get(level, level)
+    return "▫️", NEUTRAL_LEVEL_LABELS.get(level, level)
+
+
+def format_level_badge(
+    level: str, knife_capped: bool = False, *, actionable: bool = True
+) -> str:
+    emoji, label = _level_display(level, actionable=actionable)
     suffix = " [防接飞刀封顶]" if knife_capped else ""
     return f"{emoji} <b>{_esc(label)}</b>{suffix}"
 
@@ -122,15 +139,16 @@ def format_check_summary(
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Render concise summary card with inline detail and re-check buttons."""
     action = OPPORTUNITY_LEVEL_ACTIONS.get(snap.effective_level, "")
+    actionable = not snap.is_stale and snap.qualification == QUAL_PURE_BOND
     delta_str = "" if snap.is_stale else _fmt_delta(snap.score_delta)
     thresh_str = f" | 提醒线 {min_score:.0f}分" if min_score is not None else ""
 
     lines = [
         f"📄 <b>#{rule_id} {_esc(snap.fund_name)}</b> (<code>{_esc(snap.fund_code)}</code>)",
         f"类型: {_esc(snap.bucket_label)} | 参考 {_esc(snap.tenor_label)} (<code>{_fmt_num(snap.bench_yield, '.2f', '%')}</code>)",
-        f"配置评分: <b>{snap.score:.1f}/100</b>{delta_str} | {format_level_badge(snap.effective_level, snap.knife_capped)}{thresh_str}",
+        f"配置评分: <b>{snap.score:.1f}/100</b>{delta_str} | {format_level_badge(snap.effective_level, snap.knife_capped, actionable=actionable)}{thresh_str}",
     ]
-    if action and not snap.is_stale and snap.qualification == QUAL_PURE_BOND:
+    if action and actionable:
         lines.append(f"配置建议: {_esc(action)}")
 
     if snap.is_stale:
@@ -192,10 +210,14 @@ def format_snapshot_detail(snapshot_row: dict[str, Any]) -> str:
     ma60_s = float(data.get("yield_ma60_score", 0.0))
     stab_s = float(data.get("stabilization_score", 0.0))
 
+    actionable = (
+        not bool(data.get("is_stale"))
+        and data.get("qualification", QUAL_PURE_BOND) == QUAL_PURE_BOND
+    )
     lines = [
         f"🔎 <b>完整评分明细 — {_esc(data.get('fund_name', data.get('fund_code')))}</b> (<code>{_esc(data.get('fund_code'))}</code>)",
         f"风格桶: {_esc(data.get('bucket_label', ''))} | 锚定 {_esc(data.get('tenor_label', ''))}",
-        f"总分: <b>{score:.1f}/100</b>{_fmt_delta(data.get('score_delta'))} | {format_level_badge(eff_level, knife_capped)}",
+        f"总分: <b>{score:.1f}/100</b>{_fmt_delta(data.get('score_delta'))} | {format_level_badge(eff_level, knife_capped, actionable=actionable)}",
     ]
     if knife_capped:
         lines.append(f"• 原评级: {_esc(OPPORTUNITY_LEVEL_LABELS.get(raw_level, raw_level))}（因利率急升或净值连跌触发防接飞刀封顶）")
@@ -257,8 +279,10 @@ def format_rule_list_page(
         status_icon = "✅" if r["is_active"] else "⏸"
         score_str = f"{float(r['last_score']):.1f}" if r["last_score"] is not None else "-"
         lvl = r["last_level"] or "-"
-        lvl_label = OPPORTUNITY_LEVEL_LABELS.get(lvl, lvl) if lvl != "-" else "-"
-        lvl_emoji = level_emoji(lvl) if lvl != "-" else "▫️"
+        actionable = bool(r.get("is_pure_bond", 1))
+        lvl_emoji, lvl_label = (
+            _level_display(lvl, actionable=actionable) if lvl != "-" else ("▫️", "-")
+        )
         risk_tag = " 🚨防追高" if r.get("last_risk_flag") else ""
         pure_tag = "" if r.get("is_pure_bond", 1) else " [非纯债/待确认]"
         dt_str = r.get("last_nav_date") or "-"
@@ -300,17 +324,19 @@ def split_html_messages(
     """Split a list of HTML lines into message chunks each <= max_chars at line boundaries."""
     if not lines:
         return []
+    cont_prefix_len = len(continuation_header) + 1 if continuation_header else 0
+    seg_budget = max(1, max_chars - cont_prefix_len)
     chunks: list[str] = []
     cur_lines: list[str] = []
     cur_len = 0
 
     for line in lines:
-        # Ensure an abnormally long single line still respects max_chars
-        sub_lines = (
-            [line[i : i + max_chars] for i in range(0, len(line), max_chars)]
-            if len(line) > max_chars
-            else [line]
-        )
+        # Fallback for an abnormally long single line: strip tags before slicing so HTML stays valid.
+        if len(line) > seg_budget:
+            plain = re.sub(r"<[^>]+>", "", line)
+            sub_lines = [plain[i : i + seg_budget] for i in range(0, len(plain), seg_budget)]
+        else:
+            sub_lines = [line]
         for seg in sub_lines:
             add_len = len(seg) + (1 if cur_lines else 0)
             if cur_lines and cur_len + add_len > max_chars:
@@ -445,6 +471,7 @@ def format_daily_briefing_chunks(
                 f"{_esc(reasons_txt)}{_esc(extra)}"
             )
 
+    cont_header = f"{header_tag}（续）"
     if stale_items:
         lines.append("\n⏳ <b>今日数据待更新（暂不触发告警，稍后自动补查）</b>:")
         grouped: dict[str, list[str]] = {}
@@ -453,8 +480,26 @@ def format_daily_briefing_chunks(
             grouped.setdefault(reason_key, []).append(
                 f"#{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>)"
             )
+        line_budget = max(120, max_chars - len(cont_header) - 2)
         for reason_key, fund_strs in grouped.items():
-            lines.append(f"• {_esc(reason_key)}：{'、'.join(fund_strs)}")
+            prefix = f"• {_esc(reason_key)}："
+            cont_prefix = (
+                f"• {_esc(reason_key)}（续）："
+                if len(reason_key) + 6 <= line_budget // 2
+                else "  "
+            )
+            cur_line = prefix
+            has_items = False
+            for entry in fund_strs:
+                sep = "、" if has_items else ""
+                if has_items and len(cur_line) + len(sep) + len(entry) > line_budget:
+                    lines.append(cur_line)
+                    cur_line = f"{cont_prefix}{entry}"
+                else:
+                    cur_line = f"{cur_line}{sep}{entry}"
+                has_items = True
+            if has_items:
+                lines.append(cur_line)
 
     if non_pure_items:
         lines.append("\n⚠️ <b>纯债资格提示（已自动排除出纯债买入提醒）</b>:")
@@ -468,7 +513,8 @@ def format_daily_briefing_chunks(
         lines.append("\n📋 <b>全部监控一览</b>（满分100，≥60 可考虑分批买）:")
         for r, s, note in sorted_items:
             short_label = get_bucket_meta(s.bucket).short_label
-            lvl_label = OPPORTUNITY_LEVEL_LABELS.get(s.effective_level, s.effective_level)
+            actionable = not s.is_stale and s.qualification == QUAL_PURE_BOND
+            lvl_emoji, lvl_label = _level_display(s.effective_level, actionable=actionable)
             risk_badge = " 🚨" if s.risk_flag else ""
             cap_badge = " 🛡防追跌封顶" if s.knife_capped else ""
             stale_badge = f" [待更新:{s.nav_date[5:]}]" if s.is_stale else ""
@@ -479,7 +525,7 @@ def format_daily_briefing_chunks(
             note_txt = f" · {_esc(hnote)}" if hnote else ""
             lines.append(
                 f"• [{_esc(short_label)}] <b>{s.score:.1f}分</b>{delta_txt} "
-                f"{level_emoji(s.effective_level)}{_esc(lvl_label)}"
+                f"{lvl_emoji}{_esc(lvl_label)}"
                 f"{cap_badge}{risk_badge}{stale_badge} "
                 f"| #{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>){qual_badge}"
                 f"{carry_txt}{note_txt}"
@@ -493,7 +539,7 @@ def format_daily_briefing_chunks(
                 f"{_esc(err)} — 可发送 <code>/bondcheck {r['id']}</code> 重试"
             )
 
-    return split_html_messages(lines, max_chars=max_chars, continuation_header=f"{header_tag}（续）")
+    return split_html_messages(lines, max_chars=max_chars, continuation_header=cont_header)
 
 
 def format_daily_briefing(
