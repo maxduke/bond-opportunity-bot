@@ -69,7 +69,7 @@ def _human_trigger_note(note: Optional[str]) -> str:
     parts: list[str] = []
     for seg in note.split("、"):
         if seg == "进入风险预警":
-            parts.append("新进防追高提醒")
+            parts.append("新增")
         elif seg == "触发风险预警":
             parts.append("防追高提醒")
         elif seg == "跨阈值达标":
@@ -405,7 +405,7 @@ def format_daily_briefing_chunks(
     if opportunities:
         conclusion_parts.append(f"{len(opportunities)} 只进入可买区间")
     if fresh_risks:
-        conclusion_parts.append(f"{len(fresh_risks)} 只触发防追高提醒（建议新钱暂缓）")
+        conclusion_parts.append(f"{len(fresh_risks)} 只防追高（新钱暂缓）")
     if stale_items:
         conclusion_parts.append(f"{len(stale_items)} 只待今晚净值更新")
     if not opportunities and not fresh_risks and evaluated_items:
@@ -417,7 +417,7 @@ def format_daily_briefing_chunks(
         conclusion = f"今日拉取失败 {len(failed_items)} 只，请稍后重试"
     else:
         if not opportunities and fresh_risks:
-            conclusion_parts.insert(0, "暂无适合新买入的债基")
+            conclusion_parts.insert(0, "暂无买点")
         conclusion = "；".join(conclusion_parts) or "监控数据已更新"
     lines.append(f"💡 <b>今日结论</b>: {_esc(conclusion)}")
 
@@ -440,38 +440,54 @@ def format_daily_briefing_chunks(
             f"(近3年{_fmt_pct01(overview.credit_3y_pct3y)}分位)"
         )
 
-    if opportunities:
-        lines.append(f"\n🎯 <b>{_esc(opportunity_title)}</b>:")
-        for r, s, note in opportunities:
-            short_label = get_bucket_meta(s.bucket).short_label
-            lbl = OPPORTUNITY_LEVEL_LABELS.get(s.effective_level, s.effective_level)
-            hnote = _human_trigger_note(note)
-            tag = f" [{_esc(hnote)}]" if hnote else ""
-            lines.append(
-                f"• [{_esc(short_label)}] #{r['id']} {_esc(s.fund_name)}："
-                f"<b>{s.score:.1f}分</b> {level_emoji(s.effective_level)}{_esc(lbl)}{tag}"
-            )
-
-    if fresh_risks:
-        lines.append("\n⚠️ <b>防追高提醒（建议新钱暂缓买入，持有的留意短期回撤）</b>:")
-        for r, s, _ in fresh_risks:
-            short_label = get_bucket_meta(s.bucket).short_label
-            reasons_txt = "、".join(_human_risk_reason(reason) for reason in s.risk_reasons)
-            detail_bits: list[str] = []
-            if s.carry_bps is not None:
-                detail_bits.append(f"息差 {_bps_to_pct(s.carry_bps, signed=True)}")
+    eligible_ids = {r["id"] for r, _, _ in opportunities}
+    groups: dict[str, list[str]] = {}
+    for r, s, note in sorted_items:
+        if s.is_stale:
+            continue
+        short_label = get_bucket_meta(s.bucket).short_label
+        emoji, label = _level_display(s.effective_level, actionable=s.qualification == QUAL_PURE_BOND)
+        heading = f"[{short_label}]"
+        if r["id"] in eligible_ids:
+            heading += f" 🎯{opportunity_title}"
+        if s.risk_flag:
+            heading += " ⚠️防追高"
+        else:
+            heading += f" {emoji}{label}"
+        if s.carry_bps is not None:
+            heading += f" · 息差 {_bps_to_pct(s.carry_bps, signed=True)}"
+        if s.risk_flag:
+            reasons = "、".join(_human_risk_reason(reason) for reason in s.risk_reasons)
+            if reasons:
+                heading += f"\n{reasons}"
             if s.yield_vs_ma60_bps is not None:
-                if s.yield_vs_ma60_bps < 0:
-                    detail_bits.append(f"利率较近3月均值偏低 {_bps_to_pct(abs(s.yield_vs_ma60_bps))}")
-                else:
-                    detail_bits.append(f"利率较近3月均值偏高 {_bps_to_pct(s.yield_vs_ma60_bps)}")
-            extra = f"（{'，'.join(detail_bits)}）" if detail_bits else ""
-            lines.append(
-                f"• [{_esc(short_label)}] #{r['id']} {_esc(s.fund_name)}{_qual_badge(s.qualification)}："
-                f"{_esc(reasons_txt)}{_esc(extra)}"
-            )
+                heading += f" · 利率较近3月均值 {_bps_to_pct(s.yield_vs_ma60_bps, signed=True)}"
+
+        badges = _qual_badge(s.qualification)
+        if s.knife_capped:
+            badges += " 🛡防追跌封顶"
+        if note:
+            badges += f" · {_esc(_human_trigger_note(note))}"
+        groups.setdefault(heading, []).append(
+            f"• #{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>) "
+            f"<b>{s.score:.1f}分</b>{_fmt_delta(s.score_delta)}{badges}"
+        )
 
     cont_header = f"{header_tag}（续）"
+    # Keep the shared risk context on every page of a large group.
+    budget = max_chars - len("\n".join(lines)) - 1
+    for heading, rows in groups.items():
+        title = f"\n<b>{_esc(heading)}</b>"
+        block = title
+        for row in rows:
+            if block != title and len(block) + 1 + len(row) > budget:
+                lines.append(block)
+                budget = max_chars - len(cont_header) - 1
+                block = title
+            block += f"\n{row}"
+        lines.append(block)
+        budget = max_chars - len(cont_header) - 1
+
     if stale_items:
         lines.append("\n⏳ <b>今日数据待更新（暂不触发告警，稍后自动补查）</b>:")
         grouped: dict[str, list[str]] = {}
@@ -507,28 +523,6 @@ def format_daily_briefing_chunks(
             lines.append(
                 f"• #{r['id']} {_esc(s.fund_name)}{_qual_badge(s.qualification)}: "
                 f"{_esc(s.equity_warning or '')}"
-            )
-
-    if sorted_items:
-        lines.append("\n📋 <b>全部监控一览</b>（满分100，≥60 可考虑分批买）:")
-        for r, s, note in sorted_items:
-            short_label = get_bucket_meta(s.bucket).short_label
-            actionable = not s.is_stale and s.qualification == QUAL_PURE_BOND
-            lvl_emoji, lvl_label = _level_display(s.effective_level, actionable=actionable)
-            risk_badge = " 🚨" if s.risk_flag else ""
-            cap_badge = " 🛡防追跌封顶" if s.knife_capped else ""
-            stale_badge = f" [待更新:{s.nav_date[5:]}]" if s.is_stale else ""
-            qual_badge = _qual_badge(s.qualification)
-            delta_txt = "" if s.is_stale else _fmt_delta(s.score_delta)
-            carry_txt = "" if s.is_stale else f" | 息差 {_bps_to_pct(s.carry_bps, signed=True)}"
-            hnote = _human_trigger_note(note)
-            note_txt = f" · {_esc(hnote)}" if hnote else ""
-            lines.append(
-                f"• [{_esc(short_label)}] <b>{s.score:.1f}分</b>{delta_txt} "
-                f"{lvl_emoji}{_esc(lvl_label)}"
-                f"{cap_badge}{risk_badge}{stale_badge} "
-                f"| #{r['id']} {_esc(s.fund_name)} (<code>{_esc(s.fund_code)}</code>){qual_badge}"
-                f"{carry_txt}{note_txt}"
             )
 
     if failed_items:
