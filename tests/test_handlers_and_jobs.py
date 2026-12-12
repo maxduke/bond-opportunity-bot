@@ -418,11 +418,11 @@ def test_mid_job_unsubscription_and_rule_pause_aborts_send(temp_db, monkeypatch)
 
 
 @pytest.mark.parametrize("interrupt", ["send_failure", "unsubscribe"])
-def test_50_rules_split_under_telegram_limit_and_partial_failure_keeps_baseline(temp_db, monkeypatch, interrupt):
+def test_90_rules_split_under_telegram_limit_and_partial_failure_keeps_baseline(temp_db, monkeypatch, interrupt):
     set_briefing_mode(1001, "on", conn=temp_db)
     items = []
     rules_created = []
-    for i in range(1, 51):
+    for i in range(1, 91):
         code = f"{i:06d}"
         r = create_rule(
             1001, code, f"测试长期纯债基金{i:02d}", "mid_long_credit", True, 60.0,
@@ -433,6 +433,7 @@ def test_50_rules_split_under_telegram_limit_and_partial_failure_keeps_baseline(
 
     chunks = format_daily_briefing_chunks(_make_overview(), items, [])
     assert len(chunks) >= 2
+    assert all("今日达标配置窗口" in c and "<code>000" in c for c in chunks)
     assert all(len(c) <= 3800 for c in chunks)
 
     # Simulate partial send failure on chunk #2 inside daily_briefing_job
@@ -974,3 +975,20 @@ def test_stale_snapshot_saves_when_score_or_diagnostics_change(temp_db, monkeypa
 
 
 
+
+
+def test_briefing_groups_only_matching_risks_and_keeps_individual_changes():
+    items = []
+    for i, carry, risk in [(1, -8, True), (2, -8, True), (3, -9, True), (4, -8, False)]:
+        snap = _make_snap(
+            f"{i:06d}", f"债基<{i}>", 20 + i, "NEUTRAL", risk=risk,
+            carry_bps=carry, score_delta=i / 10, yield_vs_ma60_bps=-9,
+        )
+        items.append(({"id": i, "min_score": 60}, snap, "进入风险预警" if i == 1 else None))
+    text = "\n".join(format_daily_briefing_chunks(None, items, []))
+    assert text.count("利率偏低且倒挂") == 2
+    assert text.count("[中长债]") == 3
+    assert text.count("新增") == 1
+    assert "21.0分</b> (+0.1) · 新增" in text
+    for i in range(1, 5):
+        assert text.count(f"债基&lt;{i}&gt;") == 1

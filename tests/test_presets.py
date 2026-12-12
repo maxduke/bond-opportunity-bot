@@ -41,3 +41,8 @@ def test_infer_bucket_keywords():
     assert infer_bucket("XX纯债债券A", "债券型-长债", "中债综合指数") == "mid_long_credit"
     assert infer_bucket(None, None, None) == "mid_long_credit"
     assert "003376" in BOND_PRESETS
+
+
+def test_policy_bank_and_broad_bond_index_buckets():
+    assert infer_bucket("景顺长城中债0-3年政策性金融债指数A", "指数型-固收") == "rate_1_3y"
+    assert infer_bucket("华夏亚债中国指数A", "指数型-固收", "iBoxx亚债中国指数") == "mid_long_credit"

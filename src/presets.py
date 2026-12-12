@@ -110,7 +110,7 @@ def infer_bucket(
     if any(kw in combined for kw in ("超短债", "中短债", "短债", "1年以下")):
         return "short_credit"
 
-    is_rate = any(kw in combined for kw in ("国开", "政金", "农发", "进出口", "国债", "利率"))
+    is_rate = any(kw in combined for kw in ("国开", "政金", "政策性金融债", "农发", "进出口", "国债", "利率"))
     if is_rate:
         if any(kw in combined for kw in ("7-10", "7年", "10年", "30年", "长期", "长债")):
             return "rate_long"
