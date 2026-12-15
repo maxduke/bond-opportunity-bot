@@ -324,16 +324,16 @@ def fetch_and_cache_repo_rates(
             time.sleep(sleep_seconds)
 
         s_arg, e_arg = c_start.strftime("%Y%m%d"), c_end.strftime("%Y%m%d")
-        logger.info("Fetching repo_rate_hist %s..%s", s_arg, e_arg)
+        logger.info("Fetching interest_rate_repo_hist_cm %s..%s", s_arg, e_arg)
         try:
             df = _call_with_retries(
-                lambda s=s_arg, e=e_arg: ak.repo_rate_hist(start_date=s, end_date=e),
-                f"repo_rate_hist({s_arg}..{e_arg})",
+                lambda s=s_arg, e=e_arg: ak.interest_rate_repo_hist_cm(start_date=s, end_date=e),
+                f"interest_rate_repo_hist_cm({s_arg}..{e_arg})",
             )
             total_upserted += _upsert_repo_df(conn, df)
         except Exception as exc:
             last_exc = exc
-            logger.warning("repo_rate_hist failed for %s..%s: %s", s_arg, e_arg, exc)
+            logger.warning("interest_rate_repo_hist_cm failed for %s..%s: %s", s_arg, e_arg, exc)
 
     if total_upserted == 0 and last_exc is not None:
         raise last_exc
@@ -416,8 +416,8 @@ def ensure_macro_fresh(
         curve_rows = _upsert_bond_yield_df(conn, df_y)
         try:
             df_r = _call_with_retries(
-                lambda: ak.repo_rate_hist(start_date=s_arg, end_date=e_arg),
-                f"repo_rate_hist({s_arg}..{e_arg})",
+                lambda: ak.interest_rate_repo_hist_cm(start_date=s_arg, end_date=e_arg),
+                f"interest_rate_repo_hist_cm({s_arg}..{e_arg})",
             )
             repo_rows = _upsert_repo_df(conn, df_r)
         except Exception as exc:

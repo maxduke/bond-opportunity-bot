@@ -44,7 +44,7 @@ def _load_remote_trade_days() -> Optional[set[date]]:
         return _REMOTE_TRADE_DAYS
     install_default_requests_timeout(AKSHARE_CALL_TIMEOUT_SECONDS)
     try:
-        df = ak.tool_trade_date_hist_sina()
+        df = ak.calendar_trade_date_hist_sina()
         if df is None or df.empty:
             return None
         col = "trade_date" if "trade_date" in df.columns else "日期"

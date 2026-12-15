@@ -191,7 +191,7 @@ def test_ensure_macro_fresh_degrades_when_repo_fails_with_recent_cache(tmp_path,
             raise TimeoutError("chinamoney timeout")
 
         monkeypatch.setattr(bond_data.ak, "bond_china_yield", fake_yield)
-        monkeypatch.setattr(bond_data.ak, "repo_rate_hist", failing_repo)
+        monkeypatch.setattr(bond_data.ak, "interest_rate_repo_hist_cm", failing_repo)
         monkeypatch.setattr(bond_data, "FETCH_RETRY_DELAY_SECONDS", 0.0)
 
         # Case 1: Empty repo_rates -> cannot degrade, must raise
@@ -221,7 +221,7 @@ def test_ensure_macro_fresh_degrades_when_repo_fails_with_recent_cache(tmp_path,
 
         set_fetch_meta("macro_refreshed_at", datetime.now(SHANGHAI_TZ).isoformat(), conn=conn)
         # Today's curve exists, so only checking its date would take the TTL fast path.
-        monkeypatch.setattr(bond_data.ak, "repo_rate_hist", lambda **_: pd.DataFrame())
+        monkeypatch.setattr(bond_data.ak, "interest_rate_repo_hist_cm", lambda **_: pd.DataFrame())
         info = bond_data.ensure_macro_fresh(conn, required_date=last_dt)
         assert info["repo_max_date"] == prev_dt and info["repo_degraded"]
         assert not info["refreshed"]
