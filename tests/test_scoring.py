@@ -324,3 +324,36 @@ def test_score_delta_consistent_with_10_day_old_snapshot_and_repeat_check():
     assert first.factor_deltas == second.factor_deltas
 
 
+def test_spring_festival_11_day_repo_gap_does_not_expire_but_14_day_gap_does():
+    wide = _make_synthetic_macro()
+    # Replace final two dates with a Spring Festival-like 11-calendar-day jump (2027-02-04 -> 2027-02-15)
+    base_dates = pd.bdate_range("2023-12-01", periods=len(wide) - 1, freq="B")
+    # Ensure last base date is 2027-02-04 by shifting
+    end_shift = pd.Timestamp("2027-02-04") - base_dates[-1]
+    dates_pre = base_dates + end_shift
+    post_holiday = pd.Timestamp("2027-02-15")
+    wide["date"] = list(dates_pre) + [post_holiday]
+    # Simulate FDR007 not yet published on first trading day after Spring Festival (11-day gap)
+    wide.loc[wide.index[-1], "fdr007"] = np.nan
+    macro_11d = prepare_macro_features(wide)
+    nav_df = _make_nav(wide["date"])
+
+    snap_11d = evaluate_latest_snapshot(
+        "015736", "长盛盛裕纯债D", "mid_long_credit", nav_df, macro_11d,
+        stock_pct=0.0, expected_date="2027-02-15", fund_type="债券型-长债",
+    )
+    assert snap_11d.nav_date == "2027-02-15"
+    assert snap_11d.is_stale is False
+
+    # A 14-calendar-day gap (2027-02-04 -> 2027-02-18) must still expire
+    wide_14d = wide.copy()
+    wide_14d.loc[wide_14d.index[-1], "date"] = pd.Timestamp("2027-02-18")
+    nav_14d = _make_nav(wide_14d["date"])
+    snap_14d = evaluate_latest_snapshot(
+        "015736", "长盛盛裕纯债D", "mid_long_credit", nav_14d, prepare_macro_features(wide_14d),
+        stock_pct=0.0, expected_date="2027-02-18", fund_type="债券型-长债",
+    )
+    assert snap_14d.is_stale is True
+    assert any("FDR007" in reason for reason in snap_14d.stale_reasons)
+
+
