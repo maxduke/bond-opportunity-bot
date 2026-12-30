@@ -661,8 +661,12 @@ def fetch_and_cache_fund(
                 "SELECT COUNT(*) AS n, MAX(date) AS max_dt, MIN(date) AS min_dt FROM fund_nav WHERE code = ?",
                 (code,),
             ).fetchone()
-        has_fund_type = bool(meta_row is not None and str(meta_row["fund_type"] or "").strip())
-        if meta_row is not None and nav_row is not None and int(nav_row["n"] or 0) > 10 and has_fund_type:
+        has_qualification_data = (
+            meta_row is not None
+            and bool(str(meta_row["fund_type"] or "").strip())
+            and _as_float(meta_row["stock_pct"]) is not None
+        )
+        if has_qualification_data and nav_row is not None and int(nav_row["n"] or 0) > 10:
             needs_date_catchup = bool(required_date and (not nav_row["max_dt"] or nav_row["max_dt"] < required_date))
             if not needs_date_catchup:
                 if ttl_hours is not None:

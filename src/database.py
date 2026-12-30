@@ -152,6 +152,14 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA_SQL)
     with db_transaction(conn):
+        # Reclassify the former default once, preserving future explicit bucket choices.
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            conn.execute(
+                "UPDATE bond_rules SET bucket = 'mid_long_rate' "
+                "WHERE fund_code = '001021' AND bucket = 'mid_long_credit'"
+            )
+            conn.execute("PRAGMA user_version = 1")
+
         existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(bond_rules)")}
         if "alert_baseline_qual" not in existing_cols:
             conn.execute("ALTER TABLE bond_rules ADD COLUMN alert_baseline_qual TEXT")

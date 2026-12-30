@@ -50,6 +50,13 @@ BUCKETS: dict[str, BucketMeta] = {
         tenor_label="5Y国债",
         short_label="中长债",
     ),
+    "mid_long_rate": BucketMeta(
+        bucket="mid_long_rate",
+        label="中长利率债",
+        bench_tenor="tsy_y5",
+        tenor_label="5Y国债",
+        short_label="中长利率",
+    ),
     "rate_long": BucketMeta(
         bucket="rate_long",
         label="长久期利率债",
@@ -109,6 +116,9 @@ def infer_bucket(
     combined = " ".join(str(part or "") for part in (name, fund_type, benchmark_text))
     if any(kw in combined for kw in ("超短债", "中短债", "短债", "1年以下")):
         return "short_credit"
+
+    if "亚债中国指数" in combined or "亚债基金中国指数" in combined:
+        return "mid_long_rate"
 
     is_rate = any(kw in combined for kw in ("国开", "政金", "政策性金融债", "农发", "进出口", "国债", "利率"))
     if is_rate:

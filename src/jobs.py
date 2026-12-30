@@ -470,10 +470,15 @@ def _intraday_reviews(
             logger.warning("规则 %s 的评分明细无法解析，跳过盘中复核", rule["id"])
             continue
         if (not isinstance(detail, dict) or detail.get("is_stale")
-                or detail.get("qualification") != QUAL_PURE_BOND
-                or detail.get("bucket") != rule["bucket"]):
+                or detail.get("qualification") != QUAL_PURE_BOND):
             continue
         bucket = rule["bucket"]
+        # The pre-upgrade close for 001021 used the same 5Y anchor and scoring.
+        if detail.get("bucket") != bucket and not (
+            rule["fund_code"] == "001021" and bucket == "mid_long_rate"
+            and detail.get("bucket") == "mid_long_credit" and detail.get("bench_tenor") == "tsy_y5"
+        ):
+            continue
         hit = is_opportunity_eligible(snap["score"], snap["effective_level"], rule["min_score"])
         risks = market.risks(bucket, detail.get("nav_rsi14")) if market else ()
         # A reason still inside the nightly hysteresis buffer is not a new warning.

@@ -198,7 +198,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "📖 <b>命令说明</b>\n\n"
         "• <code>/macro</code> — 中债国债收益率、FDR007 与 AAA信用利差全景\n"
         "• <code>/addbond &lt;代码&gt; [风格桶] [阈值]</code> — 添加监控（风格桶可选: "
-        "<code>short_credit</code> / <code>rate_1_3y</code> / <code>mid_long_credit</code> / <code>rate_long</code>）\n"
+        + " / ".join(f"<code>{bucket}</code>" for bucket in BUCKETS)
+        + "）\n"
         "• <code>/addpresets</code> — 一键导入 9 只已校准纯债预设\n"
         "• <code>/bondlist</code> — 浏览规则卡片并快捷查询/暂停/删除\n"
         "• <code>/bondcheck [id]</code> — 手动查询单个或全部启用规则评分\n"

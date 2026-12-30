@@ -45,4 +45,7 @@ def test_infer_bucket_keywords():
 
 def test_policy_bank_and_broad_bond_index_buckets():
     assert infer_bucket("景顺长城中债0-3年政策性金融债指数A", "指数型-固收") == "rate_1_3y"
-    assert infer_bucket("华夏亚债中国指数A", "指数型-固收", "iBoxx亚债中国指数") == "mid_long_credit"
+    assert infer_bucket("华夏亚债中国指数A", "指数型-固收", "iBoxx亚债基金中国指数") == "mid_long_rate"
+    assert infer_bucket("华夏亚债中国指数A") == "mid_long_rate"
+    assert infer_bucket(None, "指数型-固收", "iBoxx亚债中国指数") == "mid_long_rate"
+    assert get_bucket_meta("mid_long_rate").bench_tenor == "tsy_y5"

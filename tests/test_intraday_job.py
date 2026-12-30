@@ -193,3 +193,36 @@ def test_mixed_risks_in_one_bucket_identify_affected_rules(review):
     ]
     text = jobs.format_intraday_chunks(PREV, market, items, 0)[0]
     assert "防追高编号 #11" in text and "#12" not in text
+
+
+def test_asia_bond_upgrade_keeps_previous_close_usable(review):
+    conn, _, market, _ = review
+    rid = add(conn, code="001021")
+    other = add(conn)
+    manual = add(conn, uid=1002, code="001021", bucket="rate_long")
+    conn.execute("UPDATE bond_rules SET bucket='rate_long' WHERE id=?", (manual,))
+    conn.execute("PRAGMA user_version = 0")
+    conn.commit()
+
+    database.init_schema(conn)
+    rule = database.get_rule(rid, conn=conn)
+    assert rule["bucket"] == "mid_long_rate"
+    assert database.get_rule(other, conn=conn)["bucket"] == "mid_long_credit"
+    assert database.get_rule(manual, conn=conn)["bucket"] == "rate_long"
+    reviews = jobs._intraday_reviews(conn, [rule], PREV, market)
+    assert [item.bucket for item in reviews] == ["mid_long_rate"]
+
+    # Explicit choices after upgrading survive restarts.
+    conn.execute("UPDATE bond_rules SET bucket='mid_long_credit' WHERE id=?", (rid,))
+    conn.commit()
+    database.init_schema(conn)
+    assert database.get_rule(rid, conn=conn)["bucket"] == "mid_long_credit"
+
+
+@pytest.mark.parametrize("code,tenor", [("001235", "tsy_y5"), ("001021", "tsy_y3")])
+def test_asia_bond_upgrade_rejects_unrelated_bucket_mismatch(review, code, tenor):
+    conn, _, market, _ = review
+    rid = add(conn, code=code, bench_tenor=tenor)
+    rule = database.get_rule(rid, conn=conn)
+    rule["bucket"] = "mid_long_rate"
+    assert jobs._intraday_reviews(conn, [rule], PREV, market) == []

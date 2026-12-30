@@ -278,7 +278,7 @@ def test_cold_start_backfill_raises_on_upstream_failure(tmp_path, monkeypatch):
         db_close()
 
 
-def test_jbgk_retries_and_missing_fund_type_bypasses_ttl_cache(tmp_path, monkeypatch):
+def test_jbgk_retries_and_incomplete_qualification_bypasses_ttl_cache(tmp_path, monkeypatch):
     conn = db_init(tmp_path / "jbgk_retry.db", admin_user_id=1001)
     try:
         monkeypatch.setattr(bond_data, "FETCH_RETRY_DELAY_SECONDS", 0.0)
@@ -324,7 +324,14 @@ def test_jbgk_retries_and_missing_fund_type_bypasses_ttl_cache(tmp_path, monkeyp
         meta2 = bond_data.load_fund_meta_row(conn, "015736")
         assert meta2 is not None and meta2["fund_type"] == "债券型-长债"
 
-        # Now with fund_type populated, TTL fast-path hits cleanly
+        # A missing allocation needs a retry even with fresh NAV and type.
+        conn.execute("UPDATE fund_meta SET stock_pct = NULL WHERE code = '015736'")
+        conn.commit()
+        retry = fetch_and_cache_fund(conn, "015736", session=RetrySess(), ttl_hours=6.0)
+        assert retry["cached"] is False
+        assert bond_data.load_fund_meta_row(conn, "015736")["stock_pct"] == 0.0
+
+        # A disclosed zero is valid and cacheable.
         info3 = fetch_and_cache_fund(conn, "015736", session=RetrySess(), ttl_hours=6.0)
         assert info3["cached"] is True
     finally:
