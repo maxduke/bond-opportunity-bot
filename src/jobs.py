@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -33,8 +33,9 @@ from .database import (
     update_rule_baseline,
     update_rule_observation,
 )
-from .formatters import format_daily_briefing_chunks
-from .market import async_is_trading_day
+from .formatters import format_daily_briefing_chunks, format_intraday_chunks
+from .intraday import IntradayMarket, Review, fetch_intraday_market
+from .market import async_is_trading_day, expected_scoring_date
 from .presets import get_bond_preset, infer_bucket
 from .scoring import (
     LEVEL_RANK,
@@ -453,3 +454,81 @@ def _advance_baselines(
             risk_reasons=effective_reasons,
             conn=conn,
         )
+
+
+def _intraday_reviews(
+    conn: sqlite3.Connection, rules: list[dict[str, Any]], prev: str, market: IntradayMarket | None,
+) -> list[Review]:
+    reviews = []
+    for rule in rules:
+        snap = get_latest_snapshot(rule["id"], conn=conn)
+        if not snap or snap["nav_date"] != prev or snap["macro_date"] != prev:
+            continue
+        try:
+            detail = json.loads(snap["breakdown_json"])
+        except (TypeError, ValueError):
+            logger.warning("规则 %s 的评分明细无法解析，跳过盘中复核", rule["id"])
+            continue
+        if (not isinstance(detail, dict) or detail.get("is_stale")
+                or detail.get("qualification") != QUAL_PURE_BOND
+                or detail.get("bucket") != rule["bucket"]):
+            continue
+        bucket = rule["bucket"]
+        hit = is_opportunity_eligible(snap["score"], snap["effective_level"], rule["min_score"])
+        risks = market.risks(bucket, detail.get("nav_rsi14")) if market else ()
+        # A reason still inside the nightly hysteresis buffer is not a new warning.
+        known = _parse_risk_reasons(snap["risk_reasons"]) | _parse_risk_reasons(
+            rule["alert_baseline_risk_reasons"]
+        )
+        reviews.append(Review(
+            rule["id"], rule["fund_name"], bucket, snap["score"], hit, risks,
+            tuple(reason for reason in risks if reason not in known),
+            missing_rsi=detail.get("nav_rsi14") is None,
+        ))
+    return reviews
+
+
+async def intraday_briefing_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Read-only review. No daily refresh, snapshots, delivery markers or catch-up."""
+    now = datetime.now(SHANGHAI_TZ)
+    if now.hour >= 15 or await async_is_trading_day(now.date()) is not True:
+        return
+    conn = get_db()
+    users = [sub for sub in list_briefing_subscribers(conn=conn)
+             if list_user_rules(sub["user_id"], active_only=True, conn=conn)]
+    if not users:
+        return
+    prev = await expected_scoring_date(now)
+    try:
+        market = await asyncio.to_thread(fetch_intraday_market, conn, now.date(), date.fromisoformat(prev))
+    except Exception:
+        logger.exception("盘中行情不可用，保留上个交易日达标提示")
+        market = None
+
+    for sub in users:
+        uid, mode = sub["user_id"], sub["briefing_mode"]
+        rules = list_user_rules(uid, active_only=True, conn=conn)
+        if not rules or get_briefing_mode(uid, conn=conn) != mode:
+            continue
+        current = datetime.now(SHANGHAI_TZ)
+        if market and not market.fresh_at(current):
+            logger.warning("盘中曲线已过期，国债 %s，中票 %s", market.treasury_time, market.credit_time)
+            market = None
+        reviews = _intraday_reviews(conn, rules, prev, market)
+        if mode == "smart" and not any(r.eligible or r.new_risks for r in reviews):
+            continue
+        chunks = format_intraday_chunks(prev, market, reviews, len(rules) - len(reviews))
+        try:
+            for index, chunk in enumerate(chunks):
+                current = datetime.now(SHANGHAI_TZ)
+                if current.date() != now.date() or current.hour >= 15:
+                    return
+                if index and (
+                    get_briefing_mode(uid, conn=conn) != mode
+                    or list_user_rules(uid, active_only=True, conn=conn) != rules
+                    or (market and not market.fresh_at(current))
+                ):
+                    break
+                await context.bot.send_message(chat_id=uid, text=chunk, parse_mode=ParseMode.HTML)
+        except Exception:
+            logger.exception("向用户 %s 发送盘中复核失败", uid)

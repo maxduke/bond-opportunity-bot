@@ -90,6 +90,7 @@ ADMIN_USER_ID = _parse_int("ADMIN_USER_ID", None)
 DB_FILE = os.getenv("DB_FILE", str(PROJECT_ROOT / "data" / "bond_bot.db")).strip()
 
 BRIEFING_TIMES_STR = os.getenv("DAILY_BRIEFING_TIMES", "22:00").strip()
+INTRADAY_TIME = os.getenv("INTRADAY_BRIEFING_TIME", "14:50").strip() if BRIEFING_TIMES_STR else ""
 BOND_ALERT_THRESHOLD = _parse_float("BOND_ALERT_THRESHOLD", 60.0)
 DATA_CACHE_TTL_HOURS = _parse_float("DATA_CACHE_TTL_HOURS", 6.0)
 # Covers 8–11 calendar-day Spring Festival / National Day breaks while still expiring >=14 day gaps.
@@ -125,6 +126,8 @@ def validate_config() -> None:
         errors.append("缺少必需的环境变量 TELEGRAM_TOKEN")
     if ADMIN_USER_ID is None:
         errors.append("缺少必需的环境变量 ADMIN_USER_ID")
+    if INTRADAY_TIME and not re.fullmatch(r"1[34]:[0-5][0-9]", INTRADAY_TIME):
+        errors.append("INTRADAY_BRIEFING_TIME 应为 13:00–14:59 或留空")
     if DATA_CACHE_TTL_HOURS < 0:
         errors.append("DATA_CACHE_TTL_HOURS 不能为负数")
     if not (0.0 <= BOND_ALERT_THRESHOLD <= 100.0):

@@ -19,7 +19,7 @@ from .bond_data import (
     load_fund_nav,
     load_yield_wide,
 )
-from .config import ADMIN_USER_ID, BOND_ALERT_THRESHOLD, BRIEFING_TIMES_STR, DATA_CACHE_TTL_HOURS
+from .config import ADMIN_USER_ID, BOND_ALERT_THRESHOLD, BRIEFING_TIMES_STR, DATA_CACHE_TTL_HOURS, INTRADAY_TIME
 from .database import (
     add_whitelist,
     create_rule,
@@ -206,7 +206,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "• <code>/bondthreshold &lt;id&gt; &lt;分数&gt;</code> — 修改告警阈值（0–100）\n"
         "• <code>/delbond &lt;id&gt;</code> — 删除监控及历史快照\n"
         "• <code>/briefing on|smart|off</code> — 每日简报模式（默认时间: "
-        f"<code>{BRIEFING_TIMES_STR or '未启用'}</code>）"
+        f"<code>{BRIEFING_TIMES_STR or '未启用'}</code>，盘中复核 {INTRADAY_TIME or '关闭'}）"
         f"{admin_lines}",
         parse_mode=ParseMode.HTML,
     )
@@ -236,8 +236,8 @@ async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not context.args:
         mode = get_briefing_mode(user_id, conn=conn)
         await update.message.reply_text(
-            f"📣 当前简报模式: <b>{mode}</b>（发送时间: <code>{BRIEFING_TIMES_STR or '全局未配置'}</code>）\n"
-            "用法: <code>/briefing on</code>（每日都推）| <code>/briefing smart</code>（仅达标/风险预警推送）| <code>/briefing off</code>",
+            f"📣 当前简报模式: <b>{mode}</b>（正式评分 <code>{BRIEFING_TIMES_STR or '全局未配置'}</code>，盘中复核 {INTRADAY_TIME or '关闭'}）\n"
+            "用法: <code>/briefing on</code>（每日都推）| <code>/briefing smart</code>（盘中仅复核上期达标或新增风险，晚间推送达标或风险变化）| <code>/briefing off</code>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -252,7 +252,7 @@ async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     set_briefing_mode(user_id, mode, conn=conn)
     desc = {
         "on": "已开启每日简报（每个交易日定时推送全部启用规则）。",
-        "smart": "已开启智能静默巡检（平时静默更新，仅在进入买点区、档位升级、新触发防追高提醒或异常时推送）。",
+        "smart": "已开启智能静默巡检（盘中仅复核上期达标或新增风险，晚间推送新达标、升级、新增风险或异常）。",
         "off": "已关闭每日简报。",
     }[mode]
     await update.message.reply_text(f"✅ {desc}")

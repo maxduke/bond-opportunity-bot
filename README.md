@@ -30,6 +30,40 @@
 - `/briefing on|smart|off` — 切换每日简报模式
 - 管理员命令：`/add_w <uid>`、`/del_w <uid>`、`/list_w`、`/refresh`
 
+## 14:50 申购参考
+
+交易日上海时间 14:50 复核上个交易日的正式评分。用默认 CFETS 国债和 AAA 中票曲线、当日 FDR007 及上期净值 RSI 检查追高风险。国债变动以中债上个交易日日终为参照，包含来源口径差异。消息分别标明曲线时间。盘中不重算买入分数，不使用期货调整评级，也不写入正式行情、评分、告警基线或晚间补查状态。
+
+- `/briefing on` 每日发送，按类型合并，展开上期达标和新增风险的基金。
+- `/briefing smart` 仅在上期有符合当前阈值及有效等级的纯债基金，或出现新增风险原因时发送。已在晚间告警缓冲区内的原因不重复提醒。晚间仍独立判断正式信号。
+- `/briefing off` 关闭两次推送。全局可设 `INTRADAY_BRIEFING_TIME=14:50`（13:00–14:59），留空仅关闭盘中复核。`DAILY_BRIEFING_TIMES` 留空则全部关闭。15:00 起停止发送盘中消息。
+
+无上个交易日有效纯债快照的基金不参与复核。必要行情缺失、日期不符或任一曲线标注时间滞后超过 30 分钟时，不判断新增风险。此时仍向每日订阅者及有上期达标基金的智能订阅者说明复核未完成。
+
+## 盘中评分研究
+
+独立脚本使用默认 9 只基金和 60 分阈值，结果保存在 `data/intraday/`。它不读取用户规则、不发送 Telegram 消息，也不更新生产数据库。首次使用会下载多年数据，建议提前跑一次历史回放预热缓存。
+
+```bash
+# 事后回放，单独统计
+python scripts/analyze_intraday_scoring.py replay 2026-12-14 --at 14:50
+python scripts/analyze_intraday_scoring.py compare --mode replay --day 2026-12-14
+python scripts/analyze_intraday_scoring.py report --mode replay
+
+# 实采，每次调用采一轮。可分别安排在上海时间 14:45、14:50 和 14:55
+python scripts/analyze_intraday_scoring.py capture --contract 2703
+
+# 当晚 22:00 对照，净值未齐时可在 22:45 再跑一次
+python scripts/analyze_intraday_scoring.py compare
+python scripts/analyze_intraday_scoring.py report --at 14:50
+```
+
+- 命令可交给定时任务调用，默认不注册任务。`--contract` 是可选的中金所季度合约年月，示例为 2027 年 3 月，换月需手动调整。省略则不采期货。
+- 实采用 CFETS 默认曲线，保留原始响应、本机接收时间和行情标注时间。国债、AAA 中票可能不同步，时间差仅表示接口标注的滞后。指定分钟的历史曲线可能经过补写，仅供回放。
+- 试算沿用 V2 模型，使用当日 FDR007 和上一交易日的净值指标。缺关键曲线或当日 FDR007 时停止试算。国开债和期货仅供观察。日终对照使用当日中债曲线和正式净值，缺数据的基金排除并记录原因。
+- 每轮保留 `inputs.json`、冻结的 `estimate.json` 和按时间命名的对照报告。连续采样时，报告中的 `inverse_direction` 比较 5 年、10 年期货同合约价格变化与对应国债从盘中到日终的收益率差是否反向，走平记为空。该差值包含不同来源的口径差异。
+- `report` 默认汇总 14:50，按日选该分钟首份已有对照的试算和最新一次补查，另列估算 58～62 分区间。样本数按基金日计，误达标和漏达标只统计模型阈值，不包含持仓资格、用户阈值或告警去重。
+
 ## 实证验证与本地运行
 
 完整实证数据报告见 [empirical_report.md](docs/empirical_report.md)。

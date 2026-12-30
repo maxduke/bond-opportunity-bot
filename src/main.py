@@ -10,7 +10,7 @@ from telegram import BotCommand, BotCommandScopeAllPrivateChats, MenuButtonComma
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, filters
 
 from .bond_data import wait_for_refreshes
-from .config import ADMIN_USER_ID, BRIEFING_TIMES_STR, TELEGRAM_TOKEN, log_config, validate_config
+from .config import ADMIN_USER_ID, BRIEFING_TIMES_STR, INTRADAY_TIME, TELEGRAM_TOKEN, log_config, validate_config
 from .database import db_close, db_init
 from .handlers import (
     add_bond_command,
@@ -30,7 +30,7 @@ from .handlers import (
     threshold_command,
     toggle_rule_command,
 )
-from .jobs import daily_briefing_job
+from .jobs import daily_briefing_job, intraday_briefing_job
 from .market import async_check_calendar_coverage
 
 logger = logging.getLogger(__name__)
@@ -145,6 +145,14 @@ def main() -> None:
             scheduled.append(t_str)
         except Exception as exc:
             logger.error("无效简报时间 %r: %s", t_str, exc)
+
+    if INTRADAY_TIME and scheduled:
+        job_queue.run_daily(
+            intraday_briefing_job,
+            time=time.fromisoformat(INTRADAY_TIME).replace(tzinfo=SHANGHAI_TZ),
+            name="bond_intraday_review",
+        )
+        logger.info("已注册盘中风险复核 (Asia/Shanghai): %s", INTRADAY_TIME)
 
     job_queue.run_repeating(
         weekly_calendar_check_job,
