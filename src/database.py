@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from .config import ADMIN_USER_ID, DB_FILE
+from .config import ADMIN_USER_ID, BOND_ALERT_THRESHOLD, DB_FILE
 
 logger = logging.getLogger(__name__)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS bond_rules (
     fund_name TEXT,
     bucket TEXT NOT NULL,
     is_pure_bond INTEGER NOT NULL DEFAULT 1,
-    min_score REAL NOT NULL DEFAULT 60.0,
+    min_score REAL NOT NULL DEFAULT 45.0,
     is_active INTEGER NOT NULL DEFAULT 1,
     last_score REAL,
     last_level TEXT,
@@ -159,6 +159,12 @@ def init_schema(conn: sqlite3.Connection) -> None:
                 "WHERE fund_code = '001021' AND bucket = 'mid_long_credit'"
             )
             conn.execute("PRAGMA user_version = 1")
+
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+            # Legacy rules have no marker distinguishing the default from an explicit 60.
+            if BOND_ALERT_THRESHOLD == 45.0:
+                conn.execute("UPDATE bond_rules SET min_score = 45 WHERE min_score = 60")
+            conn.execute("PRAGMA user_version = 2")
 
         existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(bond_rules)")}
         if "alert_baseline_qual" not in existing_cols:

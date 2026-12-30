@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from .config import OPPORTUNITY_LEVEL_ACTIONS, OPPORTUNITY_LEVEL_LABELS
+from .config import BOND_ALERT_THRESHOLD
 from .intraday import IntradayMarket, Review
 from .presets import get_bucket_meta
 from .scoring import (
@@ -18,8 +18,7 @@ from .scoring import (
     QUAL_UNVERIFIED,
     BondSnapshot,
     MacroOverview,
-    is_opportunity_eligible,
-    level_emoji,
+    snapshot_knife_gate,
 )
 
 PAGE_SIZE = 4
@@ -72,14 +71,9 @@ def _human_trigger_note(note: Optional[str]) -> str:
         if seg == "进入风险预警":
             parts.append("新增")
         elif seg == "触发风险预警":
-            parts.append("防追高提醒")
+            parts.append("风险提示")
         elif seg == "跨阈值达标":
-            parts.append("新达可买线")
-        elif seg == "首次达标":
-            parts.append("首次达可买线")
-        elif seg.startswith("等级升至 "):
-            lvl = seg.split(" ", 1)[1]
-            parts.append(f"升至{OPPORTUNITY_LEVEL_LABELS.get(lvl, lvl)}")
+            parts.append("新达标")
         else:
             parts.append(seg)
     return "、".join(parts)
@@ -94,18 +88,10 @@ NEUTRAL_LEVEL_LABELS = {
 }
 
 
-def _level_display(level: str, *, actionable: bool = True) -> tuple[str, str]:
-    if actionable:
-        return level_emoji(level), OPPORTUNITY_LEVEL_LABELS.get(level, level)
-    return "▫️", NEUTRAL_LEVEL_LABELS.get(level, level)
-
-
-def format_level_badge(
-    level: str, knife_capped: bool = False, *, actionable: bool = True
-) -> str:
-    emoji, label = _level_display(level, actionable=actionable)
-    suffix = " [防接飞刀封顶]" if knife_capped else ""
-    return f"{emoji} <b>{_esc(label)}</b>{suffix}"
+def _status(eligible: bool, blocked: bool) -> str:
+    if blocked:
+        return "🔴暂缓买入"
+    return "🟢适合配置" if eligible else "⚪观望"
 
 
 def format_macro_overview(overview: Optional[MacroOverview]) -> str:
@@ -139,30 +125,30 @@ def format_check_summary(
     min_score: Optional[float] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Render concise summary card with inline detail and re-check buttons."""
-    action = OPPORTUNITY_LEVEL_ACTIONS.get(snap.effective_level, "")
+    threshold = BOND_ALERT_THRESHOLD if min_score is None else min_score
     actionable = not snap.is_stale and snap.qualification == QUAL_PURE_BOND
     delta_str = "" if snap.is_stale else _fmt_delta(snap.score_delta)
-    thresh_str = f" | 提醒线 {min_score:.0f}分" if min_score is not None else ""
+    thresh_str = f" | 提醒线 {min_score:g}分" if min_score is not None else ""
 
     lines = [
         f"📄 <b>#{rule_id} {_esc(snap.fund_name)}</b> (<code>{_esc(snap.fund_code)}</code>)",
         f"类型: {_esc(snap.bucket_label)} | 参考 {_esc(snap.tenor_label)} (<code>{_fmt_num(snap.bench_yield, '.2f', '%')}</code>)",
-        f"配置评分: <b>{snap.score:.1f}/100</b>{delta_str} | {format_level_badge(snap.effective_level, snap.knife_capped, actionable=actionable)}{thresh_str}",
+        f"配置评分: <b>{snap.score:.1f}/100</b>{delta_str} | {NEUTRAL_LEVEL_LABELS[snap.effective_level]}{thresh_str}",
     ]
-    if action and actionable:
-        lines.append(f"配置建议: {_esc(action)}")
+    if actionable:
+        lines.append(f"配置建议: {_status(snap.eligible(threshold), snap.risk_flag or snap.knife_capped)}")
 
     if snap.is_stale:
         lines.append(f"⏳ <b>数据待更新</b>: {_esc('；'.join(snap.stale_reasons))}")
     if snap.knife_capped:
-        raw_lbl = OPPORTUNITY_LEVEL_LABELS.get(snap.raw_level, snap.raw_level)
+        raw_lbl = NEUTRAL_LEVEL_LABELS.get(snap.raw_level, snap.raw_level)
         lines.append(
-            f"🛡 <b>防接飞刀保护</b>: 原评级「{_esc(raw_lbl)}」已限制为「可分批买」"
+            f"🛡 <b>防接飞刀保护</b>: 原评级「{_esc(raw_lbl)}」已封顶"
             f"（近1月利率变化 {_bps_to_pct(snap.yield_chg20_bps, signed=True)}，近5日净值 {_bps_to_pct(snap.nav_ret5_bps, signed=True)}）"
         )
     if snap.risk_flag:
         human_reasons = "、".join(_human_risk_reason(r) for r in snap.risk_reasons)
-        lines.append(f"🚨 <b>防追高提醒</b>: {_esc(human_reasons)}")
+        lines.append(f"🚨 <b>风险提示</b>: {_esc(human_reasons)}")
     if snap.equity_warning:
         lines.append(f"⚠️ {_esc(snap.equity_warning)}")
 
@@ -211,20 +197,18 @@ def format_snapshot_detail(snapshot_row: dict[str, Any]) -> str:
     ma60_s = float(data.get("yield_ma60_score", 0.0))
     stab_s = float(data.get("stabilization_score", 0.0))
 
-    actionable = (
-        not bool(data.get("is_stale"))
-        and data.get("qualification", QUAL_PURE_BOND) == QUAL_PURE_BOND
-    )
+    if snapshot_knife_gate(data) and "防接飞刀" not in risk_reasons:
+        risk_reasons = [*risk_reasons, "防接飞刀"]
     lines = [
         f"🔎 <b>完整评分明细 — {_esc(data.get('fund_name', data.get('fund_code')))}</b> (<code>{_esc(data.get('fund_code'))}</code>)",
         f"风格桶: {_esc(data.get('bucket_label', ''))} | 锚定 {_esc(data.get('tenor_label', ''))}",
-        f"总分: <b>{score:.1f}/100</b>{_fmt_delta(data.get('score_delta'))} | {format_level_badge(eff_level, knife_capped, actionable=actionable)}",
+        f"总分: <b>{score:.1f}/100</b>{_fmt_delta(data.get('score_delta'))} | {_esc(NEUTRAL_LEVEL_LABELS.get(eff_level, eff_level))}",
     ]
     if knife_capped:
-        lines.append(f"• 原评级: {_esc(OPPORTUNITY_LEVEL_LABELS.get(raw_level, raw_level))}（因利率急升或净值连跌触发防接飞刀封顶）")
+        lines.append(f"• 原评级: {_esc(NEUTRAL_LEVEL_LABELS.get(raw_level, raw_level))}（因利率急升或净值连跌触发防接飞刀封顶）")
     if risk_reasons:
         human_reasons = "、".join(_human_risk_reason(r) for r in risk_reasons)
-        lines.append(f"• 🚨 防追高提醒: {_esc(human_reasons)}")
+        lines.append(f"• 🚨 风险提示: {_esc(human_reasons)}")
     if data.get("equity_warning"):
         lines.append(f"• ⚠️ {_esc(data['equity_warning'])}")
 
@@ -280,19 +264,16 @@ def format_rule_list_page(
         status_icon = "✅" if r["is_active"] else "⏸"
         score_str = f"{float(r['last_score']):.1f}" if r["last_score"] is not None else "-"
         lvl = r["last_level"] or "-"
-        actionable = bool(r.get("is_pure_bond", 1))
-        lvl_emoji, lvl_label = (
-            _level_display(lvl, actionable=actionable) if lvl != "-" else ("▫️", "-")
-        )
-        risk_tag = " 🚨防追高" if r.get("last_risk_flag") else ""
+        lvl_label = NEUTRAL_LEVEL_LABELS.get(lvl, lvl)
+        risk_tag = " 🚨风险提示" if r.get("last_risk_flag") else ""
         pure_tag = "" if r.get("is_pure_bond", 1) else " [非纯债/待确认]"
         dt_str = r.get("last_nav_date") or "-"
 
         lines.append(
             f"{status_icon} <b>#{rid} {_esc(r.get('fund_name') or r['fund_code'])}</b> "
             f"(<code>{_esc(r['fund_code'])}</code>){pure_tag}\n"
-            f"   [{_esc(bmeta.short_label)}] | 提醒线: {float(r['min_score']):.0f}分 | "
-            f"最新: <b>{score_str}</b> {lvl_emoji}{_esc(lvl_label)}{risk_tag} ({_esc(dt_str)})"
+            f"   [{_esc(bmeta.short_label)}] | 提醒线: {float(r['min_score']):g}分 | "
+            f"最新: <b>{score_str}</b> {_esc(lvl_label)}{risk_tag} ({_esc(dt_str)})"
         )
 
         row_btns = [
@@ -371,8 +352,6 @@ def format_daily_briefing_chunks(
     failed_items: list[tuple[dict[str, Any], str]],
     header_tag: str = "📊 <b>每日债基机会简报</b>",
     max_chars: int = MAX_TELEGRAM_CHARS,
-    *,
-    opportunity_title: str = "今日达标配置窗口",
 ) -> list[str]:
     """Format priority-sorted daily briefing split safely within Telegram message length limits."""
     sorted_items = sorted(
@@ -380,40 +359,35 @@ def format_daily_briefing_chunks(
         key=lambda item: (
             not item[1].is_stale,
             item[1].qualification == QUAL_PURE_BOND,
+            item[1].eligible(item[0]["min_score"]),
+            not item[1].risk_flag,
             item[1].score,
         ),
         reverse=True,
     )
 
-    opportunities = [
-        (r, s, note)
-        for r, s, note in sorted_items
-        if is_opportunity_eligible(
-            s.score,
-            s.effective_level,
-            float(r["min_score"]),
-            qualification=s.qualification,
-            is_stale=s.is_stale,
-        )
-    ]
+    opportunities = sum(s.eligible(r["min_score"]) for r, s, _ in sorted_items)
     stale_items = [(r, s, note) for r, s, note in sorted_items if s.is_stale]
-    fresh_risks = [(r, s, note) for r, s, note in sorted_items if s.risk_flag and not s.is_stale]
+    fresh_risks = sum(
+        s.risk_flag and not s.is_stale and s.qualification == QUAL_PURE_BOND
+        for _, s, _ in sorted_items
+    )
     non_pure_items = [(r, s) for r, s, _ in sorted_items if s.qualification != QUAL_PURE_BOND]
 
     lines = [header_tag]
 
     conclusion_parts: list[str] = []
     if opportunities:
-        conclusion_parts.append(f"{len(opportunities)} 只进入可买区间")
+        conclusion_parts.append(f"{opportunities} 只适合配置")
     if fresh_risks:
-        conclusion_parts.append(f"{len(fresh_risks)} 只防追高（新钱暂缓）")
+        conclusion_parts.append(f"{fresh_risks} 只暂缓买入")
     if stale_items:
         conclusion_parts.append(f"{len(stale_items)} 只待今晚净值更新")
     if not opportunities and not fresh_risks and evaluated_items:
         if stale_items:
-            conclusion = f"已出净值的基金暂无新买点（已有继续持有）；另有 {len(stale_items)} 只待更新净值"
+            conclusion = f"已更新基金暂无买点；另有 {len(stale_items)} 只待更新净值"
         else:
-            conclusion = "暂无适合新买入的债基，存量继续持有、新钱先观望"
+            conclusion = "暂无买点，继续观望"
     elif not evaluated_items and failed_items:
         conclusion = f"今日拉取失败 {len(failed_items)} 只，请稍后重试"
     else:
@@ -441,20 +415,15 @@ def format_daily_briefing_chunks(
             f"(近3年{_fmt_pct01(overview.credit_3y_pct3y)}分位)"
         )
 
-    eligible_ids = {r["id"] for r, _, _ in opportunities}
     groups: dict[str, list[str]] = {}
     for r, s, note in sorted_items:
         if s.is_stale:
             continue
         short_label = get_bucket_meta(s.bucket).short_label
-        emoji, label = _level_display(s.effective_level, actionable=s.qualification == QUAL_PURE_BOND)
-        heading = f"[{short_label}]"
-        if r["id"] in eligible_ids:
-            heading += f" 🎯{opportunity_title}"
-        if s.risk_flag:
-            heading += " ⚠️防追高"
-        else:
-            heading += f" {emoji}{label}"
+        status = _status(s.eligible(r["min_score"]), s.risk_flag or s.knife_capped)
+        if s.qualification != QUAL_PURE_BOND:
+            status = "▫️仅展示评分"
+        heading = f"[{short_label}] {status}"
         if s.carry_bps is not None:
             heading += f" · 息差 {_bps_to_pct(s.carry_bps, signed=True)}"
         if s.risk_flag:
@@ -573,25 +542,29 @@ def format_intraday_chunks(
                      f" · FDR007 {market.current['fdr007']:.2f}%")
         missing = [f"#{r.rule_id}" for r in reviews if r.missing_rsi]
         if added:
-            lines.append(f"⚠️ 盘中新增防追高 {added} 只")
+            lines.append(f"⚠️ 盘中新增风险 {added} 只")
         elif not missing:
-            lines.append("已复核基金无新增防追高")
+            lines.append("已复核基金无新增风险")
         if missing:
             lines.append("净值 RSI 不足，未复核过热风险 " + " ".join(missing))
 
     continuation = header + f"（续 · {prev} 正式评分）"
     groups = {}
     for item in reviews:
-        key = (item.bucket, item.eligible, item.new_risks, bool(item.risks))
+        key = (item.bucket, item.eligible, item.new_risks, bool(item.risks), item.missing_rsi)
         groups.setdefault(key, []).append(item)
-    for (bucket, eligible, new_risks, risk), items in groups.items():
+    for (bucket, eligible, new_risks, risk, missing_rsi), items in groups.items():
         label = get_bucket_meta(bucket).short_label
         if eligible or new_risks:
             status = " · 上期达标" if eligible else ""
             if new_risks:
-                status += " · ⚠️ 新增" + "、".join(map(_human_risk_reason, new_risks))
+                status += " · 🔴暂缓买入 · 新增" + "、".join(map(_human_risk_reason, new_risks))
             elif risk:
-                status += " · ⚠️ 仍有追高风险"
+                status += " · 🔴暂缓买入"
+            elif market is None or missing_rsi:
+                status += " · 复核未完成"
+            else:
+                status += " · 🟢适合配置"
             title = f"<b>{label}{status}</b>"
             rows = [f"• #{item.rule_id} {_esc(item.name)} {item.score:.1f}分" for item in items]
             lines.extend(split_html_messages(
@@ -603,10 +576,10 @@ def format_intraday_chunks(
             span = f"{min(scores):.1f}"
             if max(scores) != min(scores):
                 span += f"～{max(scores):.1f}"
-            badge = " ⚠️ 防追高" if risk else ""
+            badge = " 🔴暂缓买入" if risk else " ⚪观望"
             lines.append(f"• {label} ×{len(scores)} · {span}分{badge}")
             if risk and any(r.bucket == bucket and not r.risks for r in reviews):
-                lines.append("防追高编号 " + " ".join(f"#{r.rule_id}" for r in items))
+                lines.append("风险编号 " + " ".join(f"#{r.rule_id}" for r in items))
     if skipped:
         lines.append(f"另有 {skipped} 只缺少有效纯债评分，未参与复核")
     lines.append("盘中仅复核风险，今日评分待净值更新。")

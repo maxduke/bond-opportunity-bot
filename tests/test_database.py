@@ -178,3 +178,20 @@ def test_rule_baseline_migrates_existing_database(tmp_path):
         assert rule["alert_baseline_risk_reasons"] == "低估负Carry追高"
     finally:
         db_close()
+
+
+def test_threshold_migration_once_and_respects_environment(monkeypatch):
+    for default, expected in [(45, 45), (60, 60), (55, 60)]:
+        monkeypatch.setattr("src.database.BOND_ALERT_THRESHOLD", default)
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        init_schema(conn)
+        ids = [create_rule(1001, code, "债基", "mid_long_credit", True, threshold, conn=conn)["id"]
+               for code, threshold in [("001235", 60), ("015736", 62.5)]]
+        conn.execute("PRAGMA user_version = 1")
+        init_schema(conn)
+        assert [get_rule(i, conn=conn)["min_score"] for i in ids] == [expected, 62.5]
+        conn.execute("UPDATE bond_rules SET min_score = 60")
+        init_schema(conn)
+        assert get_rule(ids[0], conn=conn)["min_score"] == 60
+        conn.close()

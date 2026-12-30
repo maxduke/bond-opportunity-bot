@@ -253,7 +253,7 @@ async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     set_briefing_mode(user_id, mode, conn=conn)
     desc = {
         "on": "已开启每日简报（每个交易日定时推送全部启用规则）。",
-        "smart": "已开启智能静默巡检（盘中仅复核上期达标或新增风险，晚间推送新达标、升级、新增风险或异常）。",
+        "smart": "已开启智能静默巡检（盘中仅复核上期达标或新增风险，晚间推送新达标、评分升级、新增风险或异常）。",
         "off": "已关闭每日简报。",
     }[mode]
     await update.message.reply_text(f"✅ {desc}")
@@ -503,7 +503,6 @@ async def check_bond_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     chunks = format_daily_briefing_chunks(
         overview, evaluated, failed, header_tag="🔎 <b>手动批量评分查询（不推进告警基线）</b>",
-        opportunity_title="最新达标配置窗口",
     )
     await msg.edit_text(chunks[0], parse_mode=ParseMode.HTML)
     for extra in chunks[1:]:

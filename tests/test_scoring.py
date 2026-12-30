@@ -102,6 +102,8 @@ def test_strong_opportunity_and_anti_knife_cap():
     snap_b = evaluate_latest_snapshot("015736", "长盛盛裕纯债D", "mid_long_credit", nav_b, macro_b)
     assert snap_b.raw_level in ("STRONG", "RARE")
     assert snap_b.knife_capped is True
+    assert snap_b.risk_flag and "防接飞刀" in snap_b.risk_reasons
+    assert not snap_b.eligible(45)
     assert snap_b.effective_level == "MODERATE"
 
 

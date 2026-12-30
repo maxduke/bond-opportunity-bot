@@ -64,9 +64,10 @@ def is_opportunity_eligible(
     min_score: float,
     qualification: str = QUAL_PURE_BOND,
     is_stale: bool = False,
+    risk_flag: bool = False,
 ) -> bool:
     """Single source of truth for pure-bond threshold eligibility across runtime & backtest."""
-    if is_stale or qualification != QUAL_PURE_BOND:
+    if risk_flag or is_stale or qualification != QUAL_PURE_BOND:
         return False
     if not math.isfinite(score) or score < float(min_score):
         return False
@@ -141,6 +142,12 @@ class BondSnapshot:
     qualification: str = QUAL_PURE_BOND
     is_stale: bool = False
     stale_reasons: tuple[str, ...] = ()
+
+    def eligible(self, min_score: float) -> bool:
+        return is_opportunity_eligible(
+            self.score, self.effective_level, min_score, qualification=self.qualification,
+            is_stale=self.is_stale, risk_flag=self.risk_flag or self.knife_capped,
+        )
 
     def to_breakdown_dict(self) -> dict[str, Any]:
         """Serialize complete snapshot metrics to a JSON-safe dictionary."""
@@ -319,8 +326,8 @@ def compute_scored_panel(
     merged["raw_level"] = merged["score"].map(lambda s: classify_level(s) if pd.notna(s) else None)
 
     # Anti-knife gate: prevent STRONG/RARE while yield is surging or NAV is bleeding
-    merged["knife_gate"] = (merged["yield_chg20_bps"] > 15.0) | (
-        (merged["nav_ret5_bps"] < -20.0) & (merged["yield_chg5_bps"] > 2.0)
+    merged["knife_gate"] = knife_gate(
+        merged["yield_chg20_bps"], merged["yield_chg5_bps"], merged["nav_ret5_bps"]
     )
     merged["knife_capped"] = merged["knife_gate"] & merged["raw_level"].isin(["STRONG", "RARE"])
     merged["effective_level"] = np.where(
@@ -334,6 +341,19 @@ def compute_scored_panel(
     merged["risk_flag"] = merged["risk_overheat"] | merged["risk_neg_carry"] | merged["risk_tight_cs"]
 
     return merged
+
+
+def knife_gate(change20, change5, nav5):
+    """Apply the same gate to scalar observations and historical series."""
+    return (change20 > 15.0) | ((nav5 < -20.0) & (change5 > 2.0))
+
+
+def snapshot_knife_gate(data: dict) -> bool:
+    """Older snapshots persisted the cap only for STRONG and RARE scores."""
+    return bool(data.get("knife_capped") or knife_gate(
+        data.get("yield_chg20_bps") or 0, data.get("yield_chg5_bps") or 0,
+        data.get("nav_ret5_bps") or 0,
+    ))
 
 
 def risk_conditions(row):
@@ -357,6 +377,8 @@ def risk_reasons(row: pd.Series | dict) -> tuple[str, ...]:
         reasons.append("低估负Carry追高")
     if bool(row.get("risk_tight_cs")):
         reasons.append("信用利差极度压缩")
+    if row.get("knife_gate"):
+        reasons.append("防接飞刀")
     return tuple(reasons)
 
 
@@ -565,7 +587,7 @@ def evaluate_latest_snapshot(
         raw_level=str(last["raw_level"]),
         effective_level=str(last["effective_level"]),
         knife_capped=bool(last["knife_capped"]),
-        risk_flag=bool(last["risk_flag"]),
+        risk_flag=bool(last["risk_flag"] or last["knife_gate"]),
         risk_reasons=risk_reasons(last),
         equity_warning=equity_warning,
         yield_3y_score=y3_s,

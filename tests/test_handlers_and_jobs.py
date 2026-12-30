@@ -362,7 +362,7 @@ def test_stale_snapshot_and_knife_cap_and_dynamic_equity_disqualification(temp_d
 
     assert len(sent) == 1
     msg_txt = sent[0]
-    assert "今日达标配置窗口" not in msg_txt
+    assert "🟢适合配置" not in msg_txt
     assert "今日数据待更新" in msg_txt
     assert "纯债资格提示" in msg_txt
     # Stale rule baseline must NOT advance
@@ -433,7 +433,7 @@ def test_90_rules_split_under_telegram_limit_and_partial_failure_keeps_baseline(
 
     chunks = format_daily_briefing_chunks(_make_overview(), items, [])
     assert len(chunks) >= 2
-    assert all("今日达标配置窗口" in c and "<code>000" in c for c in chunks)
+    assert all("🟢适合配置" in c and "<code>000" in c for c in chunks)
     assert all(len(c) <= 3800 for c in chunks)
 
     # Simulate partial send failure on chunk #2 inside daily_briefing_job
@@ -669,7 +669,7 @@ def test_risk_warning_hysteresis_prevents_flapping_and_silent_clear(temp_db, mon
     assert len(sent) == 1
     assert get_rule(r["id"], conn=temp_db)["alert_baseline_risk_flag"] == 1
 
-    # 2. Bounces slightly to -7.5 bps (inside hysteresis buffer <= -5.0 bps) -> silent & keeps sticky flag
+    # 2. Bounces slightly to -7.5 bps (inside hysteresis buffer <= -5.0 bps) -> silent & retains the reason only
     sent.clear()
     cur_snap_ref[0] = _make_snap(
         "007097", "汇添富中债1-3年国开债A", 20.5, "NEUTRAL", risk=False,
@@ -678,7 +678,9 @@ def test_risk_warning_hysteresis_prevents_flapping_and_silent_clear(temp_db, mon
     )
     asyncio.run(jobs.daily_briefing_job(ctx))
     assert sent == []
-    assert get_rule(r["id"], conn=temp_db)["alert_baseline_risk_flag"] == 1
+    baseline = get_rule(r["id"], conn=temp_db)
+    assert baseline["alert_baseline_risk_flag"] == 0
+    assert baseline["alert_baseline_risk_reasons"] == "低估负Carry追高"
 
     # 3. Dips back to -8.5 bps next day -> NO flapping alert!
     cur_snap_ref[0] = _make_snap(
@@ -873,7 +875,7 @@ def test_stale_or_unverified_card_hides_buy_action_labels():
 
     fresh_snap = _make_snap("015736", "测试纯债", 78.0, "STRONG")
     fresh_card, _ = format_check_summary(1, fresh_snap)
-    assert "重点加配" in fresh_card
+    assert "🟢适合配置" in fresh_card
     assert "配置建议" in fresh_card
 
 
@@ -992,3 +994,23 @@ def test_briefing_groups_only_matching_risks_and_keeps_individual_changes():
     assert "21.0分</b> (+0.1) · 新增" in text
     for i in range(1, 5):
         assert text.count(f"债基&lt;{i}&gt;") == 1
+
+
+def test_entry_status_consistent_across_threshold_risk_and_recovery():
+    rule = {"id": 1, "min_score": 45, "alert_baseline_score": 44.9,
+            "alert_baseline_level": "NEUTRAL", "alert_baseline_qual": QUAL_PURE_BOND}
+    entry = _make_snap("001235", "甲", 45, "WATCH")
+    blocked = _make_snap("015736", "乙", 81, "STRONG", risk=True)
+    assert jobs.evaluate_smart_trigger(rule, entry) == "跨阈值达标"
+    assert not _make_snap("001235", "甲", 45, "NEUTRAL").eligible(45)
+    assert "⚪观望" in format_check_summary(1, entry, min_score=45.5)[0]
+    assert "🔴暂缓买入" in format_check_summary(2, blocked, min_score=45)[0]
+    text = "\n".join(format_daily_briefing_chunks(None, [
+        (dict(rule, id=2), blocked, None), (rule, entry, None),
+    ], []))
+    assert "1 只适合配置" in text and "1 只暂缓买入" in text
+    assert text.index("🟢适合配置") < text.index("🔴暂缓买入")
+    rule.update(alert_baseline_risk_flag=1, alert_baseline_score=81, alert_baseline_level="STRONG")
+    assert jobs.evaluate_smart_trigger(rule, entry) == "跨阈值达标"
+    rule.update(alert_baseline_risk_flag=0, alert_baseline_score=45, alert_baseline_level="WATCH")
+    assert jobs.evaluate_smart_trigger(rule, entry) is None

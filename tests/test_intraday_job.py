@@ -24,6 +24,7 @@ def review(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "datetime", clock)
     old = pd.Series({f"tsy_y{y}": 1.2 for y in (1, 3, 5, 10)})
     current = pd.Series(dict(old, tsy_y5=1.19, tsy_y5_pct_3y=0.4, tsy_y5_pct_1y=0.3,
+                             tsy_y5_chg20_bps=0, tsy_y5_chg5_bps=0,
                              tsy_y5_vs_ma60_bps=-8.0, credit_3y_bps=47, fdr007=1.28,
                              fdr007_ma20=1.3))
     market = intraday.IntradayMarket(NOW - timedelta(minutes=3), NOW - timedelta(minutes=8),
@@ -78,7 +79,7 @@ def test_new_risk_only_and_hysteresis(review):
     market.current["tsy_y5_pct_3y"] = 0.12
     asyncio.run(jobs.intraday_briefing_job(ctx))
     text = ctx.bot.send_message.await_args.kwargs["text"]
-    assert "新增防追高 1 只" in text and "利率偏低且倒挂" in text
+    assert "新增风险 1 只" in text and "利率偏低且倒挂" in text
     database.update_rule_baseline(rid, 25, "NEUTRAL", True,
                                   risk_reasons=["低估负Carry追高"], conn=conn)
     asyncio.run(jobs.intraday_briefing_job(ctx))
@@ -98,6 +99,7 @@ def test_outdated_curve_cannot_confirm_or_trigger_risk(review, monkeypatch):
     monkeypatch.setattr(jobs, "fetch_intraday_market", lambda *_: stale)
     asyncio.run(jobs.intraday_briefing_job(ctx))
     text = ctx.bot.send_message.await_args.kwargs["text"]
+    assert "适合配置" not in text
     assert "未完成风险复核" in text and "无新增" not in text and "倒挂" not in text
 
 
@@ -179,10 +181,11 @@ def test_incomplete_review_preserves_eligible_score_and_other_risk_checks(review
     asyncio.run(jobs.intraday_briefing_job(ctx))
     text = ctx.bot.send_message.await_args.kwargs["text"]
     assert "1 只中 1 只达标" in text and "另有 1 只缺少" in text
+    assert "适合配置" not in text
     assert "RSI 不足" in text and f"#{rid}" in text and "无新增" not in text
     market.current["tsy_y5_pct_3y"] = 0.01
     asyncio.run(jobs.intraday_briefing_job(ctx))
-    assert "新增防追高 1 只" in ctx.bot.send_message.await_args.kwargs["text"]
+    assert "新增风险 1 只" in ctx.bot.send_message.await_args.kwargs["text"]
 
 
 def test_mixed_risks_in_one_bucket_identify_affected_rules(review):
@@ -192,7 +195,7 @@ def test_mixed_risks_in_one_bucket_identify_affected_rules(review):
         intraday.Review(12, "乙", "mid_long_credit", 21, False, (), ()),
     ]
     text = jobs.format_intraday_chunks(PREV, market, items, 0)[0]
-    assert "防追高编号 #11" in text and "#12" not in text
+    assert "风险编号 #11" in text and "#12" not in text
 
 
 def test_asia_bond_upgrade_keeps_previous_close_usable(review):
@@ -225,4 +228,21 @@ def test_asia_bond_upgrade_rejects_unrelated_bucket_mismatch(review, code, tenor
     rid = add(conn, code=code, bench_tenor=tenor)
     rule = database.get_rule(rid, conn=conn)
     rule["bucket"] = "mid_long_rate"
+    assert jobs._intraday_reviews(conn, [rule], PREV, market) == []
+
+
+def test_intraday_knife_veto_and_legacy_uncapped_snapshot(review):
+    conn, ctx, market, _ = review
+    rid = add(conn, threshold=45)
+    rule = database.get_rule(rid, conn=conn)
+    market.current["tsy_y5_chg20_bps"] = 15.1
+    asyncio.run(jobs.intraday_briefing_job(ctx))
+    text = ctx.bot.send_message.await_args.kwargs["text"]
+    assert "防接飞刀" in text and "🔴暂缓买入" in text and "🟢适合配置" not in text
+    market.current["tsy_y5_chg20_bps"] = 15
+    assert jobs._intraday_reviews(conn, [rule], PREV, market)[0].risks == ()
+    conn.execute("""UPDATE bond_snapshots SET breakdown_json =
+                 json_set(breakdown_json, '$.nav_ret5_bps', -21, '$.yield_chg5_bps', 3)""")
+    assert not jobs._intraday_reviews(conn, [rule], PREV, market)[0].eligible
+    conn.execute("UPDATE bond_snapshots SET breakdown_json = json_remove(breakdown_json, '$.nav_ret5_bps')")
     assert jobs._intraday_reviews(conn, [rule], PREV, market) == []

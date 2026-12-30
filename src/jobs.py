@@ -46,6 +46,7 @@ from .scoring import (
     extract_macro_overview,
     is_opportunity_eligible,
     prepare_macro_features,
+    snapshot_knife_gate,
 )
 
 logger = logging.getLogger(__name__)
@@ -86,20 +87,15 @@ def evaluate_smart_trigger(rule: dict[str, Any], snap: BondSnapshot) -> Optional
     base_score = rule.get("alert_baseline_score")
     base_level = rule.get("alert_baseline_level")
 
-    cur_eligible = is_opportunity_eligible(
-        snap.score,
-        snap.effective_level,
-        min_score,
-        qualification=snap.qualification,
-        is_stale=snap.is_stale,
-    )
+    cur_eligible = snap.eligible(min_score)
     if base_score is None:
         base_eligible = False
     else:
         b_score = float(base_score)
         b_level = str(base_level or classify_level(b_score))
         base_eligible = is_opportunity_eligible(
-            b_score, b_level, min_score, qualification=rule["alert_baseline_qual"]
+            b_score, b_level, min_score, qualification=rule["alert_baseline_qual"],
+            risk_flag=bool(rule.get("alert_baseline_risk_flag")),
         )
 
     reasons: list[str] = []
@@ -110,9 +106,9 @@ def evaluate_smart_trigger(rule: dict[str, Any], snap: BondSnapshot) -> Optional
         if not base_eligible and cur_eligible:
             reasons.append("跨阈值达标")
 
-    if cur_eligible and base_level is not None:
+    if cur_eligible and base_eligible and base_level is not None:
         if LEVEL_RANK.get(snap.effective_level, 0) > LEVEL_RANK.get(str(base_level), 0):
-            reasons.append(f"等级升至 {snap.effective_level}")
+            reasons.append("评分升级")
 
     if risk_trigger:
         reasons.append(risk_trigger)
@@ -443,12 +439,12 @@ def _advance_baselines(
         retained = {r for r in prev_reasons if _reason_in_hysteresis(r, snap)}
         cur_reasons = set(snap.risk_reasons) if snap.risk_flag else set()
         effective_reasons = sorted(cur_reasons | retained)
-        effective_risk_flag = bool(effective_reasons)
+        # Retain reasons for warning hysteresis, but track actual eligibility separately.
         update_rule_baseline(
             rule["id"],
             snap.score,
             snap.effective_level,
-            effective_risk_flag,
+            snap.risk_flag,
             qualification=snap.qualification,
             pushed_date=pushed_date,
             risk_reasons=effective_reasons,
@@ -470,7 +466,8 @@ def _intraday_reviews(
             logger.warning("规则 %s 的评分明细无法解析，跳过盘中复核", rule["id"])
             continue
         if (not isinstance(detail, dict) or detail.get("is_stale")
-                or detail.get("qualification") != QUAL_PURE_BOND):
+                or detail.get("qualification") != QUAL_PURE_BOND
+                or any(detail.get(k) is None for k in ("yield_chg20_bps", "yield_chg5_bps", "nav_ret5_bps"))):
             continue
         bucket = rule["bucket"]
         # The pre-upgrade close for 001021 used the same 5Y anchor and scoring.
@@ -479,8 +476,11 @@ def _intraday_reviews(
             and detail.get("bucket") == "mid_long_credit" and detail.get("bench_tenor") == "tsy_y5"
         ):
             continue
-        hit = is_opportunity_eligible(snap["score"], snap["effective_level"], rule["min_score"])
-        risks = market.risks(bucket, detail.get("nav_rsi14")) if market else ()
+        hit = is_opportunity_eligible(
+            snap["score"], snap["effective_level"], rule["min_score"],
+            risk_flag=bool(snap["risk_flag"]) or snapshot_knife_gate(detail),
+        )
+        risks = market.risks(bucket, detail.get("nav_rsi14"), detail.get("nav_ret5_bps")) if market else ()
         # A reason still inside the nightly hysteresis buffer is not a new warning.
         known = _parse_risk_reasons(snap["risk_reasons"]) | _parse_risk_reasons(
             rule["alert_baseline_risk_reasons"]

@@ -11,7 +11,7 @@ import requests
 from .bond_data import fetch_fdr007, load_yield_wide
 from .market import SHANGHAI_TZ
 from .presets import get_bucket_meta
-from .scoring import prepare_macro_features, risk_conditions, risk_reasons
+from .scoring import knife_gate, prepare_macro_features, risk_conditions, risk_reasons
 
 CFETS = "https://www.chinamoney.com.cn/ags/ms/cm-u-bk-currency/RtimeYldCurv"
 CURVES = {"tsy": "100101", "mtn": "270101", "cdb": "230101"}
@@ -61,7 +61,7 @@ class IntradayMarket:
             for t in (self.treasury_time, self.credit_time)
         )
 
-    def risks(self, bucket: str, rsi: float | None) -> tuple[str, ...]:
+    def risks(self, bucket: str, rsi: float | None, nav5: float | None = None) -> tuple[str, ...]:
         tenor = get_bucket_meta(bucket).bench_tenor
         row = self.current
         flags = risk_conditions({
@@ -72,6 +72,9 @@ class IntradayMarket:
             "carry_bps": (row[tenor] - row["fdr007_ma20"]) * 100,
             "credit_3y_bps": row["credit_3y_bps"],
         })
+        flags["knife_gate"] = knife_gate(
+            row[f"{tenor}_chg20_bps"], row[f"{tenor}_chg5_bps"], nav5 if nav5 is not None else math.nan,
+        )
         return risk_reasons(flags)
 
 
@@ -90,7 +93,8 @@ def fetch_intraday_market(conn, day: date, prev: date) -> IntradayMarket:
     macro = intraday_features(load_yield_wide(conn), day, prev, curves, fetch_fdr007(day))
     previous, current = macro.iloc[-2], macro.iloc[-1]
     for tenor in ("tsy_y1", "tsy_y3", "tsy_y5", "tsy_y10"):
-        required = (f"{tenor}_pct_3y", f"{tenor}_pct_1y", f"{tenor}_vs_ma60_bps")
+        required = (f"{tenor}_pct_3y", f"{tenor}_pct_1y", f"{tenor}_vs_ma60_bps",
+                    f"{tenor}_chg5_bps", f"{tenor}_chg20_bps")
         if previous[f"{tenor}_obs_date"] != previous["date"] or current[list(required)].isna().any():
             raise ValueError(f"{tenor} 历史曲线不完整")
     if pd.isna(current["fdr007_ma20"]):
