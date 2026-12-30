@@ -284,6 +284,16 @@ def fetch_and_cache_bond_yields(
     return total_upserted
 
 
+def fetch_fdr007(day: date) -> float:
+    """Read today's fixing without updating the daily cache or its freshness marker."""
+    target = day.strftime("%Y%m%d")
+    rates = ak.interest_rate_repo_hist_cm(start_date=target, end_date=target)
+    values = rates.loc[pd.to_datetime(rates["date"]).dt.date == day, "FDR007"]
+    if values.empty or not math.isfinite(float(values.iloc[-1])):
+        raise ValueError(f"缺少 {day} FDR007")
+    return float(values.iloc[-1])
+
+
 def fetch_and_cache_repo_rates(
     conn: sqlite3.Connection,
     start_year: int = 2018,

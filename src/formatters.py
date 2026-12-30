@@ -10,6 +10,7 @@ from typing import Any, Optional
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .config import OPPORTUNITY_LEVEL_ACTIONS, OPPORTUNITY_LEVEL_LABELS
+from .intraday import IntradayMarket, Review
 from .presets import get_bucket_meta
 from .scoring import (
     QUAL_EQUITY_HYBRID,
@@ -546,3 +547,67 @@ def format_daily_briefing(
     return "\n\n".join(
         format_daily_briefing_chunks(overview, evaluated_items, failed_items, header_tag=header_tag)
     )
+
+
+def format_intraday_chunks(
+    prev: str, market: IntradayMarket | None, reviews: list[Review], skipped: int,
+) -> list[str]:
+    header = "🔔 <b>债基申购参考</b>"
+    hits = sum(item.eligible for item in reviews)
+    added = sum(bool(item.new_risks) for item in reviews)
+    lines = [header, f"📋 {prev} 正式评分 · {len(reviews)} 只中 {hits} 只达标"]
+    if not reviews:
+        return [f"{header}\n{prev} 缺少有效纯债评分，未完成风险复核。"]
+    if market is None:
+        lines.append("⚠️ 盘中行情缺失或延迟，未完成风险复核")
+    else:
+        lines.append(f"🏦 国债 {market.treasury_time:%H:%M} · 较上个交易日中债日终")
+        points = []
+        for year in (1, 3, 5, 10):
+            key = f"tsy_y{year}"
+            value = market.current[key]
+            delta = (value - market.previous[key]) * 100
+            points.append(f"{year}年 {value:.2f}% ({delta:+.1f}BP)")
+        lines.extend([" | ".join(points[:2]), " | ".join(points[2:])])
+        lines.append(f"AAA 中票 {market.credit_time:%H:%M} · 信用利差 {market.current['credit_3y_bps']:.1f}BP"
+                     f" · FDR007 {market.current['fdr007']:.2f}%")
+        missing = [f"#{r.rule_id}" for r in reviews if r.missing_rsi]
+        if added:
+            lines.append(f"⚠️ 盘中新增防追高 {added} 只")
+        elif not missing:
+            lines.append("已复核基金无新增防追高")
+        if missing:
+            lines.append("净值 RSI 不足，未复核过热风险 " + " ".join(missing))
+
+    continuation = header + f"（续 · {prev} 正式评分）"
+    groups = {}
+    for item in reviews:
+        key = (item.bucket, item.eligible, item.new_risks, bool(item.risks))
+        groups.setdefault(key, []).append(item)
+    for (bucket, eligible, new_risks, risk), items in groups.items():
+        label = get_bucket_meta(bucket).short_label
+        if eligible or new_risks:
+            status = " · 上期达标" if eligible else ""
+            if new_risks:
+                status += " · ⚠️ 新增" + "、".join(map(_human_risk_reason, new_risks))
+            elif risk:
+                status += " · ⚠️ 仍有追高风险"
+            title = f"<b>{label}{status}</b>"
+            rows = [f"• #{item.rule_id} {_esc(item.name)} {item.score:.1f}分" for item in items]
+            lines.extend(split_html_messages(
+                [title, *rows], max_chars=MAX_TELEGRAM_CHARS - len(continuation) - 1,
+                continuation_header=title,
+            ))
+        else:
+            scores = [item.score for item in items]
+            span = f"{min(scores):.1f}"
+            if max(scores) != min(scores):
+                span += f"～{max(scores):.1f}"
+            badge = " ⚠️ 防追高" if risk else ""
+            lines.append(f"• {label} ×{len(scores)} · {span}分{badge}")
+            if risk and any(r.bucket == bucket and not r.risks for r in reviews):
+                lines.append("防追高编号 " + " ".join(f"#{r.rule_id}" for r in items))
+    if skipped:
+        lines.append(f"另有 {skipped} 只缺少有效纯债评分，未参与复核")
+    lines.append("盘中仅复核风险，今日评分待净值更新。")
+    return split_html_messages(lines, continuation_header=continuation)

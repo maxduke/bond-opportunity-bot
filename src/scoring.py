@@ -329,24 +329,27 @@ def compute_scored_panel(
         merged["raw_level"],
     )
 
-    # Low-noise tactical risk flags
-    cond_overheat = (merged["yield_vs_ma60_bps"] <= -12.0) & (merged["nav_rsi14"] >= 70.0)
-    cond_neg_carry = (
-        (merged["yield_3y_pct"] <= 0.12)
-        & (merged["carry_bps"] <= 0.0)
-        & (merged["yield_vs_ma60_bps"] <= -8.0)
-    )
-    cond_tight_cs = (merged["credit_3y_bps"] <= 24.0) & (merged["yield_1y_pct"] <= 0.20)
-
-    merged["risk_overheat"] = cond_overheat.fillna(False)
-    merged["risk_neg_carry"] = cond_neg_carry.fillna(False)
-    merged["risk_tight_cs"] = cond_tight_cs.fillna(False)
+    for name, condition in risk_conditions(merged).items():
+        merged[name] = condition.fillna(False)
     merged["risk_flag"] = merged["risk_overheat"] | merged["risk_neg_carry"] | merged["risk_tight_cs"]
 
     return merged
 
 
-def _build_risk_reasons(row: pd.Series) -> tuple[str, ...]:
+def risk_conditions(row):
+    """Same conditions for the historical panel and one intraday observation."""
+    return {
+        "risk_overheat": (row["yield_vs_ma60_bps"] <= -12.0) & (row["nav_rsi14"] >= 70.0),
+        "risk_neg_carry": (
+            (row["yield_3y_pct"] <= 0.12)
+            & (row["carry_bps"] <= 0.0)
+            & (row["yield_vs_ma60_bps"] <= -8.0)
+        ),
+        "risk_tight_cs": (row["credit_3y_bps"] <= 24.0) & (row["yield_1y_pct"] <= 0.20),
+    }
+
+
+def risk_reasons(row: pd.Series | dict) -> tuple[str, ...]:
     reasons: list[str] = []
     if bool(row.get("risk_overheat")):
         reasons.append("利率急下过热")
@@ -563,7 +566,7 @@ def evaluate_latest_snapshot(
         effective_level=str(last["effective_level"]),
         knife_capped=bool(last["knife_capped"]),
         risk_flag=bool(last["risk_flag"]),
-        risk_reasons=_build_risk_reasons(last),
+        risk_reasons=risk_reasons(last),
         equity_warning=equity_warning,
         yield_3y_score=y3_s,
         yield_1y_score=y1_s,
